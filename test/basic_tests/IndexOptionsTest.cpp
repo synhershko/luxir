@@ -384,4 +384,75 @@ TEST_F(IndexOptionsTest, lowerIndexOptionsAreSmaller) {
   }
 }
 
+// Sources out of index_sort order take the reordering merge, whose norms path
+// must cope with sources and outputs that have no norm bytes.
+class IndexOptionsReorderTest : public IndexOptionsTest {
+protected:
+  int reorders = 0;
+
+  void SetUp() override {
+    IndexOptionsTest::SetUp();
+    helper.clear();
+    helper.getIndexWriter()->mergePolicy->setMergeFactor(1000);
+    Signal::listen("mergeReorder", [this](void* reordered, void*, void*) -> void* {
+      if (*(bool*)reordered) reorders++;
+      return nullptr;
+    });
+  }
+  void TearDown() override {
+    Signal::unlisten("mergeReorder");
+    IndexOptionsTest::TearDown();
+  }
+
+  void indexSegment(std::string_view prefix, int firstTs, int secondTs) {
+    ASSERT_TRUE(helper.indexAll({flatdoc("id", std::format("{}1", prefix), "ts_i", (int64_t)firstTs, "msg", "disk full"),
+                                 flatdoc("id", std::format("{}2", prefix), "ts_i", (int64_t)secondTs,
+                                         "msg", "disk full after a long write")},
+                                UpdateMessage::COMMIT).success);
+  }
+};
+
+TEST_F(IndexOptionsReorderTest, normFreeSources) {
+  put(R"({"index_sort":{"field":"ts_i"},"fields":{"msg":{"type":"text","index_options":"docs","norms":false}}})");
+  indexSegment("a", 10, 30);
+  indexSegment("b", 20, 40);
+  mergeAll();
+  EXPECT_EQ(1, reorders);
+  auto info = fieldInfos("msg").at(0);
+  EXPECT_FALSE(info.norms);
+  EXPECT_EQ(4, info.docsWithField);
+  EXPECT_EQ(4u, scores("exists(msg)").size());
+  EXPECT_EQ(4u, scores("msg:disk").size());
+}
+
+TEST_F(IndexOptionsReorderTest, downgradeDropsNorms) {
+  put(R"({"index_sort":{"field":"ts_i"},"fields":{"msg":"text"}})");
+  indexSegment("a", 10, 30);
+  indexSegment("b", 20, 40);
+  put(R"({"fields":{"msg":{"type":"text","index_options":"freqs","norms":false}}})");
+  mergeAll();
+  EXPECT_EQ(1, reorders);
+  auto info = fieldInfos("msg").at(0);
+  EXPECT_FALSE(info.norms);
+  EXPECT_EQ(4, info.docsWithField);
+  auto hits = scores("msg:disk");
+  ASSERT_EQ(4u, hits.size());
+  EXPECT_EQ(hits["a1"], hits["a2"]);
+}
+
+TEST_F(IndexOptionsReorderTest, unindexedSourceKeepsNormsOfIndexedOnes) {
+  put(R"({"index_sort":{"field":"ts_i"},"fields":{"msg":{"type":"text","index":"none"}}})");
+  indexSegment("a", 10, 30);
+  put(R"({"fields":{"msg":"text"}})");
+  indexSegment("b", 20, 40);
+  mergeAll();
+  EXPECT_EQ(1, reorders);
+  auto info = fieldInfos("msg").at(0);
+  EXPECT_TRUE(info.norms);
+  EXPECT_EQ(4u, scores("exists(msg)").size());
+  auto phrase = scores("msg:\"disk full\"");
+  ASSERT_EQ(2u, phrase.size());
+  EXPECT_GT(phrase["b1"], phrase["b2"]);
+}
+
 } // namespace luxir::test

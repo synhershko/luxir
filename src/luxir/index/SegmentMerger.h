@@ -1521,12 +1521,14 @@ private:
         NormsReader::Iterator iter(reader);
         for (int32_t localId = iter.next(); localId != NormsReader::ENDDOC; localId = iter.next()) {
           int32_t mapped = seg.remap[(size_t)localId];
-          if (mapped >= 0) norms[(size_t)mapped] = (int16_t)iter.value();
+          if (mapped < 0) continue;
+          // Only unindexed sources lack norms when the output keeps them.
+          norms[(size_t)mapped] = hasNorms && field->record->norms() ? (int16_t)iter.value() : 0;
         }
       }
       for (int32_t doc = 0; doc < (int32_t)norms.size(); doc++) {
         if (norms[(size_t)doc] < 0) continue;
-        normBytes.writeByte(pool, (uint8_t)norms[(size_t)doc]);
+        if (hasNorms) normBytes.writeByte(pool, (uint8_t)norms[(size_t)doc]);
         normDocs.addDoc(pool, doc);
         docsWithNorms++;
       }
