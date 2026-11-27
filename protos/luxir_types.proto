@@ -2295,6 +2295,9 @@ message IndexStats {
   // catch-up, deduplicated across owners. Included in the node indexing
   // reservation.
   uint64 retained_delete_bytes = 19;
+  // Writer only: merges started to reclaim the deletes of segments the merge
+  // policy no longer merges (MergePolicyDef.deletes_pct_allowed).
+  uint64 reclaim_merges = 20;
 }
 
 // Ids and generations that appear in filenames are reported in their
@@ -2322,6 +2325,9 @@ message SegmentStats {
   repeated AuxStats overlays = 13;
   uint64 bytes = 14;
   repeated RowSpaceStats spaces = 15; // non-root spaces; bytes already included in the segment
+  // Over half of a merge cap (MergePolicyDef): background merges no longer
+  // select it; deletes past deletes_pct_allowed rewrite it.
+  bool terminal = 16;
 }
 
 message RowSpaceStats {
@@ -2997,6 +3003,13 @@ message SchemaDef {
   // mode=replace_all keeps the current one unless the replacement names it.
   map<string, StoredResourceDef> stored_resources = 4;
 
+  // How the collection's segments merge: a policy registered under `name`
+  // (built in: "tiered"; plugins add others) and its params. Absent selects
+  // "tiered" with the node's --indexing.merge-factor. An unknown name or a
+  // bad param fails the schema request. mode=set replaces it only when the
+  // request names one; it applies to merge decisions from the next one on.
+  MergePolicyDef merge_policy = 6;
+
   // Per-segment overlays registered by plugins (for example term filters),
   // built for the segments of this collection. Entries are keyed by name:
   // mode=set sets the named overlays and keeps the others, and an entry with
@@ -3016,6 +3029,31 @@ message SegmentOverlayDef {
   repeated string fields = 3;
   map<string, Val> params = 4;  // read by the kind's maker
   int32 min_docs = 5;           // segments with fewer documents get no overlay
+}
+
+// A merge policy selection (SchemaDef.merge_policy) and the size limits the
+// collection's merges respect under any policy.
+message MergePolicyDef {
+  string name = 1; // empty selects "tiered"
+  // Typed params, read by the policy's maker. "tiered" takes merge_factor:
+  // the number of same-level segments that merge into one (>= 2).
+  map<string, Val> params = 2;
+  // Live bytes a background merge may produce (0 = unlimited). A segment over
+  // half of either cap takes no further part in tiered merges. Absent: 1 GiB
+  // on a remote directory, else 32 GiB when the schema has a vector field,
+  // else 5 GiB. Bytes are the segment's own data files prorated by its live
+  // docs; shared stored source files do not count. For multi-TB collections,
+  // raise it to about the collection's live bytes / 128 (a power of two,
+  // 5 to 64 GiB) to keep the segment count near a hundred.
+  optional uint64 max_merged_segment_bytes = 3;
+  // Live docs a background merge may produce (0 = unlimited, at most
+  // 2147483647). Absent: 10M on a remote directory, else 8M with a vector
+  // field, else 50M.
+  optional uint64 max_merged_segment_docs = 4;
+  // A segment no longer merged by the policy is rewritten once more than this
+  // percent of its docs are deleted (1 to 100; 100 never rewrites). Absent:
+  // 20. Not applied on a remote directory yet.
+  optional uint32 deletes_pct_allowed = 5;
 }
 
 message SchemaRequest {

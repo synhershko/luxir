@@ -152,6 +152,7 @@ defaults and constraints are described in the comments and guides.
 - [`Map`](#message-luxir.map)
 - [`Match`](#message-luxir.match)
 - [`MemoryStats`](#message-luxir.memorystats)
+- [`MergePolicyDef`](#message-luxir.mergepolicydef)
 - [`MultiMatchQuery`](#message-luxir.multimatchquery)
 - [`MultiVector`](#message-luxir.multivector)
 - [`NetworkInterfaceStats`](#message-luxir.networkinterfacestats)
@@ -1539,6 +1540,7 @@ Indexing RAM budget: the configured limit and the bytes reserved against it.
 | <a id="field-luxir.indexstats.inverters_flushing"></a>[`inverters_flushing`](#field-luxir.indexstats.inverters_flushing) | 17 | `uint64` | singular |  |
 | <a id="field-luxir.indexstats.commits"></a>[`commits`](#field-luxir.indexstats.commits) | 18 | `uint64` | singular | writer only: commits since the writer opened |
 | <a id="field-luxir.indexstats.retained_delete_bytes"></a>[`retained_delete_bytes`](#field-luxir.indexstats.retained_delete_bytes) | 19 | `uint64` | singular | Writer only: resident delete packets held by its pending set or merge catch-up, deduplicated across owners. Included in the node indexing reservation. |
+| <a id="field-luxir.indexstats.reclaim_merges"></a>[`reclaim_merges`](#field-luxir.indexstats.reclaim_merges) | 20 | `uint64` | singular | Writer only: merges started to reclaim the deletes of segments the merge policy no longer merges (MergePolicyDef.deletes\_pct\_allowed). |
 
 <a id="message-luxir.jemallocstats"></a>
 
@@ -1675,6 +1677,22 @@ Node memory: Luxir's own budgets and usage, and the process allocator's statisti
 | <a id="field-luxir.memorystats.schema_cache_bytes"></a>[`schema_cache_bytes`](#field-luxir.memorystats.schema_cache_bytes) | 7 | `uint64` | singular | Estimated parsed schema payload held by snapshots/readers, not allocator RSS. |
 | <a id="field-luxir.memorystats.live_docs_heaps"></a>[`live_docs_heaps`](#field-luxir.memorystats.live_docs_heaps) | 8 | `uint64` | singular | Live docs generations loaded from sparse files and expanded to heap bitmaps, held by readers and in-flight writer work. Dense generations are mapped and not counted. |
 | <a id="field-luxir.memorystats.live_docs_heap_bytes"></a>[`live_docs_heap_bytes`](#field-luxir.memorystats.live_docs_heap_bytes) | 9 | `uint64` | singular | Heap bytes of those generations. |
+
+<a id="message-luxir.mergepolicydef"></a>
+
+### luxir.MergePolicyDef
+
+A merge policy selection (SchemaDef.merge\_policy) and the size limits the collection's merges respect under any policy.
+
+[Source](../../protos/luxir_types.proto)
+
+| Field | Number | Type | Cardinality / group | Description |
+|---|---|---|---|---|
+| <a id="field-luxir.mergepolicydef.name"></a>[`name`](#field-luxir.mergepolicydef.name) | 1 | `string` | singular | empty selects "tiered" |
+| <a id="field-luxir.mergepolicydef.params"></a>[`params`](#field-luxir.mergepolicydef.params) | 2 | map&lt;`string`, [`Val`](#message-luxir.val)&gt; | map | Typed params, read by the policy's maker. "tiered" takes merge\_factor: the number of same-level segments that merge into one (&gt;= 2). |
+| <a id="field-luxir.mergepolicydef.max_merged_segment_bytes"></a>[`max_merged_segment_bytes`](#field-luxir.mergepolicydef.max_merged_segment_bytes) | 3 | `uint64` | optional | Live bytes a background merge may produce (0 = unlimited). A segment over half of either cap takes no further part in tiered merges. Absent: 1 GiB on a remote directory, else 32 GiB when the schema has a vector field, else 5 GiB. Bytes are the segment's own data files prorated by its live docs; shared stored source files do not count. For multi-TB collections, raise it to about the collection's live bytes / 128 (a power of two, 5 to 64 GiB) to keep the segment count near a hundred. |
+| <a id="field-luxir.mergepolicydef.max_merged_segment_docs"></a>[`max_merged_segment_docs`](#field-luxir.mergepolicydef.max_merged_segment_docs) | 4 | `uint64` | optional | Live docs a background merge may produce (0 = unlimited, at most 2147483647). Absent: 10M on a remote directory, else 8M with a vector field, else 50M. |
+| <a id="field-luxir.mergepolicydef.deletes_pct_allowed"></a>[`deletes_pct_allowed`](#field-luxir.mergepolicydef.deletes_pct_allowed) | 5 | `uint32` | optional | A segment no longer merged by the policy is rewritten once more than this percent of its docs are deleted (1 to 100; 100 never rewrites). Absent: 20. Not applied on a remote directory yet. |
 
 <a id="message-luxir.multimatchquery"></a>
 
@@ -2242,6 +2260,7 @@ Reciprocal Rank Fusion: fused\_score(d) = sum over sources s of weight\_s / (k +
 | <a id="field-luxir.schemadef.templates"></a>[`templates`](#field-luxir.schemadef.templates) | 2 | map&lt;`string`, [`FieldDef`](#message-luxir.fielddef)&gt; | map | Abstract definitions, keyed by template name. Never directly usable as a doc field; suffix matching ("title\_w" -&gt; "\_w") consults only this map, and any field/template may name one as parent. A name in both maps is an error. |
 | <a id="field-luxir.schemadef.index_sort"></a>[`index_sort`](#field-luxir.schemadef.index_sort) | 3 | [`SchemaDef.IndexSort`](#message-luxir.schemadef.indexsort) | singular | The order merges write documents in. Absent in a SET request keeps the current setting; present with an empty field clears it. Changes affect future merges only. |
 | <a id="field-luxir.schemadef.stored_resources"></a>[`stored_resources`](#field-luxir.schemadef.stored_resources) | 4 | map&lt;`string`, [`StoredResourceDef`](#message-luxir.storedresourcedef)&gt; | map | Stored-field groups, keyed by the name fields use as stored\_resource. A name is '\_', ASCII letters, digits, or underscores, and a closing '\_' (for example "\_stored\_body\_"), so it never matches a field or suffix template. A field may name only an entry here or the default "\_stored\_", which uses the defaults without one. mode=set replaces the named entries and keeps the others. The reserved "\_source\_" entry is the document source store; mode=replace\_all keeps the current one unless the replacement names it. |
+| <a id="field-luxir.schemadef.merge_policy"></a>[`merge_policy`](#field-luxir.schemadef.merge_policy) | 6 | [`MergePolicyDef`](#message-luxir.mergepolicydef) | singular | How the collection's segments merge: a policy registered under \`name\` (built in: "tiered"; plugins add others) and its params. Absent selects "tiered" with the node's --indexing.merge-factor. An unknown name or a bad param fails the schema request. mode=set replaces it only when the request names one; it applies to merge decisions from the next one on. |
 | <a id="field-luxir.schemadef.segment_overlays"></a>[`segment_overlays`](#field-luxir.schemadef.segment_overlays) | 7 | [`SegmentOverlayDef`](#message-luxir.segmentoverlaydef) | repeated | Per-segment overlays registered by plugins (for example term filters), built for the segments of this collection. Entries are keyed by name: mode=set sets the named overlays and keeps the others, and an entry with an empty kind removes that name (its existing files stay with their segments until those are merged away). An unknown kind or a bad param fails the schema request. Segments written earlier gain an overlay at later commits, and an overlay whose kind, fields or params changed is rebuilt. |
 
 <a id="message-luxir.schemadef.indexsort"></a>
@@ -2428,6 +2447,7 @@ Ids and generations that appear in filenames are reported in their filesystem sp
 | <a id="field-luxir.segmentstats.overlays"></a>[`overlays`](#field-luxir.segmentstats.overlays) | 13 | [`AuxStats`](#message-luxir.auxstats) | repeated |  |
 | <a id="field-luxir.segmentstats.bytes"></a>[`bytes`](#field-luxir.segmentstats.bytes) | 14 | `uint64` | singular |  |
 | <a id="field-luxir.segmentstats.spaces"></a>[`spaces`](#field-luxir.segmentstats.spaces) | 15 | [`RowSpaceStats`](#message-luxir.rowspacestats) | repeated | non-root spaces; bytes already included in the segment |
+| <a id="field-luxir.segmentstats.terminal"></a>[`terminal`](#field-luxir.segmentstats.terminal) | 16 | `bool` | singular | Over half of a merge cap (MergePolicyDef): background merges no longer select it; deletes past deletes\_pct\_allowed rewrite it. |
 
 <a id="message-luxir.servicestats"></a>
 

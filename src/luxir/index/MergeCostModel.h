@@ -44,6 +44,8 @@ struct MergeCostModel {
   static constexpr int64_t MIN_TERM_RANGE_BYTES = 64LL * 1024 * 1024;
   static constexpr int64_t MIN_TERM_PARTITION_BYTES = 2 * MIN_TERM_RANGE_BYTES;
   static constexpr int32_t DERIVED_TERM_RANGES = 0;
+  // Replay term ord maps at least this large go to scratch files.
+  static constexpr int64_t ORD_MAP_SPILL_MIN_BYTES = 64LL << 20;
   static constexpr int64_t MAX_MERGED_ORD_TERMS =
       (int64_t)std::numeric_limits<int32_t>::max() - (1 << 20);
 
@@ -113,10 +115,13 @@ struct MergeCostModel {
   static constexpr int64_t POINTS_RUN_BYTES = 1024;
   static constexpr int64_t POINTS_DECODE_BYTES = POINTS_PER_LEAF * (8 + 4 + 4);
   static constexpr int64_t SYNTHESIZED_POINT_BYTES = 16;
-  // vector growth can retain nearly 2x the 16-byte triple payload.
-  static constexpr int64_t GEO_POINT_BYTES = 32;
-  // The same for a range field's 24-byte (min, max, docid) point.
-  static constexpr int64_t RANGE_POINT_BYTES = 48;
+  // One BKD point per merged value (geo) or per (min, max) pair (range); the
+  // merge reserves the vector up front, so no growth headroom is held.
+  static constexpr int64_t GEO_POINT_BYTES = sizeof(BKDWriter::Point);
+  static constexpr int64_t RANGE_POINT_BYTES = sizeof(BasicBKDWriter<BKDInt64Traits>::Point);
+  // A TextWriter keeps one block offset and one separator key (trie or
+  // vector) per term block until its field ends.
+  static constexpr int64_t TERM_INDEX_BYTES_PER_BLOCK = 64;
   // Three 8-byte directory arrays can each retain nearly 2x vector capacity.
   static constexpr int64_t POINTS_DIRECTORY_BYTES_PER_LEAF = 48;
 
@@ -180,6 +185,39 @@ struct MergeCostModel {
   static constexpr int64_t REORDER_STORED_WRITE_BUFFER_BYTES = 1LL << 20;
   static int64_t reorderStoredBytes(int64_t mergedDocs, int64_t ramBytes = REORDER_STORED_RAM_BYTES) {
     return std::max(ramBytes, REORDER_STORED_WRITE_BUFFER_BYTES) + mergedDocs * 8;
+  }
+  // A merge that drops its inputs' _source_ writes their source-backed stored
+  // values out of them: an open source cursor holds a decoded block, the
+  // compressed read and a decompression context. The concatenating stored
+  // merge reads one input at a time; the reordered one keeps a cursor per
+  // input.
+  static constexpr int64_t SOURCE_CURSOR_CONTEXT_BYTES = 256LL << 10;
+  static int64_t sourceCursorBytes(int64_t blockBytes) {
+    return 2 * blockBytes + SOURCE_CURSOR_CONTEXT_BYTES;
+  }
+  // Under a reorder the source layout (mergeSources) can cut every input run
+  // down to single docs: a 16-byte piece and a 16-byte merged map run
+  // (SourceRun) per merged doc, each in a vector that may hold up to twice
+  // its size while it grows.
+  static constexpr int64_t SOURCE_RUN_BYTES = 16;
+  static int64_t reorderedSourceMapBytes(int64_t mergedDocs) {
+    return mergedDocs * 2 * 2 * SOURCE_RUN_BYTES;
+  }
+  // A reordered merge's peak given its most expensive field: newToOld (8
+  // bytes per merged doc) stays for the whole merge beside each field's
+  // scratch, the reordered stored fields and the source layout, and the
+  // plan (indexSortPlanBytes) peaks before any of them.
+  static int64_t reorderWorkingSetBytes(int64_t maxFieldBytes, int64_t mergedDocs, bool sources,
+                                        int64_t storedRamBytes = REORDER_STORED_RAM_BYTES) {
+    int64_t perField = std::max(maxFieldBytes, reorderStoredBytes(mergedDocs, storedRamBytes));
+    if (sources) perField = std::max(perField, reorderedSourceMapBytes(mergedDocs));
+    return std::max(perField + mergedDocs * 8, indexSortPlanBytes(mergedDocs));
+  }
+
+  // Upper bound from the source term counts (the merged dictionary is at
+  // most their sum).
+  static int64_t termIndexBytes(int64_t sourceTerms, int64_t termsPerBlock) {
+    return (sourceTerms / termsPerBlock + 1) * TERM_INDEX_BYTES_PER_BLOCK;
   }
 
   static int64_t geoPointsBytes(int64_t totalValues) {

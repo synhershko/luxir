@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <gtest/gtest.h>
+#include <map>
 #include "luxir/util/Signal.h"
 #include "test/LuxirTest.h"
 #include "test/CollectionHelper.h"
@@ -25,6 +26,7 @@
 #include <charconv>
 #include <cmath>
 #include <filesystem>
+#include <format>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -470,7 +472,7 @@ TEST_F(SortCollectorTest, fieldSortLeafMetaLivesWithItsSegment) {
   LuxirNode node(config);
   CollectionHelper helper(node, "reopen");
   auto writer = helper.getIndexWriter();
-  writer->mergePolicy->setMergeFactor(100);
+  writer->setMergeFactor(100);
   int32_t docId = 0;
   for (int32_t docs : {3 * 512 + 17, 2 * 512, 700}) {
     std::vector<Doc> batch;
@@ -682,6 +684,40 @@ TEST_F(SortCollectorTest, collectWindowFallbackCountsEachHitOnce) {
 
   EXPECT_EQ(collector.totalHits(), (int64_t)candidates.size());
   EXPECT_EQ(collector.size(), 4);
+}
+
+// Tail columns are forward-only cursors: a competitiveCandidate probe far
+// ahead must not leave a later window's tie-break reading them as missing.
+TEST_F(SortCollectorTest, tailColumnSurvivesProbeAheadOfWindow) {
+  CollectionHelper helper;
+  std::vector<Doc> docs;
+  const std::map<int32_t, int64_t> tails = {{0, 5}, {1, 6}, {2, 0}, {3, 1}, {7, 9}};
+  for (int32_t doc = 0; doc < 8; doc++) {
+    Doc input = flatdoc("id", "d" + std::to_string(doc), "primary_i", 1);
+    if (auto it = tails.find(doc); it != tails.end()) input.push_back({"tail_i", it->second});
+    docs.push_back(std::move(input));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  auto reader = helper.getIndexWriter()->snapshots.readers.getReader();
+  IntFieldType primaryType("primary_i");
+  IntFieldType tailType("tail_i");
+  std::vector<SortClause> clauses = {
+      SortClause(SortField("primary_i", primaryType, SortField::ASC)),
+      SortClause(SortField("tail_i", tailType, SortField::ASC, FieldComparator::MISSING_LAST)),
+  };
+  for (bool disableGather : {false, true}) {
+   for (bool probe : {false, true}) {
+    KeyGatherGuard guard(disableGather);
+    FieldSortCollector collector(2, clauses, reader.get(), false);
+    collector.setSegment(reader->segments()[0]);
+    collector.collectWindow(0, std::array<int32_t, 2>{0, 1});
+    if (probe) collector.competitiveCandidate(0, 7, 0.0f);
+    collector.collectWindow(0, std::array<int32_t, 2>{2, 3});
+    std::vector<segdoc> got;
+    for (const auto& doc : collector.sort()) got.push_back(doc.doc);
+    EXPECT_EQ(got, (std::vector<segdoc>{segdoc(0, 2), segdoc(0, 3)})) << "disableGather=" << disableGather << " probe=" << probe;
+   }
+  }
 }
 
 TEST_F(SortCollectorTest, unscoredConjunctionBulkMatchesPull) {
@@ -2471,7 +2507,7 @@ TEST_F(SortCollectorTest, fieldSortConstantCountWithoutCacheIsPerSegment) {
   auto writer = helper.getIndexWriter();
   writer->snapshots.readers.filterCache = std::make_shared<FilterCache>(
       FilterCacheConfig{.maxBytes = 0});
-  writer->mergePolicy->setMergeFactor(10);
+  writer->setMergeFactor(10);
   constexpr int32_t kDocsPerSeg = 5000;
   for (int32_t seg = 0; seg < 2; seg++) {
     for (int32_t i = 0; i < kDocsPerSeg; i++) {
@@ -2524,7 +2560,7 @@ TEST_F(SortCollectorTest, fieldSortConstantCountWithoutCacheIsPerSegment) {
 TEST_F(SortCollectorTest, numericBlockPruningMatchesExhaustive) {
   WholeMembershipPlanGuard wholeGuard(true);
   CollectionHelper helper;
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(10);
+  helper.getIndexWriter()->setMergeFactor(10);
   constexpr int32_t kDocsPerSeg = 5000;
   std::vector<std::string> deleted;
   int32_t docId = 0;
@@ -2857,7 +2893,7 @@ TEST_F(SortCollectorTest, numericBlockPruningMatchesExhaustive) {
 // main weight is retained.
 TEST_F(SortCollectorTest, phraseFieldSortPruningMatchesExhaustive) {
   CollectionHelper helper("phrase_field_sort");
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(10);
+  helper.getIndexWriter()->setMergeFactor(10);
   constexpr int32_t kDocsPerSeg = 5000;
   std::vector<std::string> deleted;
   int32_t docId = 0;
@@ -3157,7 +3193,7 @@ TEST_F(SortCollectorTest, keyFloorClipsValueEnvelopes) {
 TEST_F(SortCollectorTest, bestFirstFieldSortMatchesExhaustive) {
   WholeMembershipPlanGuard wholeGuard(true);
   CollectionHelper helper("best_first_sort");
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(10);
+  helper.getIndexWriter()->setMergeFactor(10);
   constexpr int32_t kDocsPerSeg = 5000;
   int32_t docId = 0;
   for (int32_t seg = 0; seg < 2; seg++) {
@@ -3290,8 +3326,8 @@ TEST_F(SortCollectorTest, bestFirstFieldSortMatchesExhaustive) {
     EXPECT_EQ(0, cost.activations);
     EXPECT_EQ(1, cost.walks);
   }
-  // Secondary clause: no sole column, no masked plan.
-  EXPECT_EQ(run(FORCED, false, true, tiesThenRand, 9, false).activations, 0);
+  // A secondary clause keeps the masked plan and breaks primary ties.
+  EXPECT_GT(run(FORCED, false, true, tiesThenRand, 9, false).activations, 0);
   // Exact count keeps every pruning route off and stays exact.
   {
     auto exact = run(FORCED, false, true, randAsc, 9, true);
@@ -3353,6 +3389,110 @@ TEST_F(SortCollectorTest, bestFirstFieldSortMatchesExhaustive) {
 // The exact-domain economics on the 5M benchgame geometry (9829 leaves):
 // the plan over a whole segment, bound order's reading at a checkpoint, and
 // the one re-decision rule over the rest.
+// A sort leading with a numeric column keeps the key-gather and bound-order
+// routes when later clauses only break ties: every route agrees with the
+// exhaustive clause walk, across tail kinds, column shapes, deletes, and the
+// range and keyset (search-after) filters a paged request sends.
+TEST_F(SortCollectorTest, multiClauseSortMatchesExhaustiveAcrossRoutes) {
+  CollectionHelper helper("multi_key_sort");
+  helper.getIndexWriter()->setMergeFactor(10);
+  auto seed = rng();
+  Rng r(seed);
+  constexpr int32_t kDocsPerSeg = 4000;
+  int32_t nDocs = 0;
+  std::vector<std::string> deletes;
+  for (int32_t seg = 0; seg < 3; seg++) {
+    for (int32_t i = 0; i < kDocsPerSeg; i++, nDocs++) {
+      std::string id = std::format("{:05}", nDocs);
+      Doc doc = flatdoc("id_s", id, "ties_i", (int64_t)r.rint(0, 15),
+                        "rand_i", (int64_t)r.rint(0, 100000),
+                        "mono_i", (int64_t)nDocs,
+                        "mv_is", vec_i(r.rint(0, 9), r.rint(10, 19)),
+                        "body_w", r.rint(0, 3) == 0 ? "other" : "alpha");
+      if (r.rint(0, 9) < 7) doc.push_back(NameVal{"sparse_i", (int64_t)r.rint(0, 3)});
+      if (r.rint(0, 9) < 6) doc.push_back(NameVal{"tail_i", (int64_t)r.rint(0, 2)});
+      if (r.rint(0, 9) > 0) doc.push_back(NameVal{"tag_s", std::string(1, (char)('a' + r.rint(0, 4)))});
+      if (r.rint(0, 9) < 8) doc.push_back(NameVal{"note_sc", std::to_string(r.rint(0, 40))});
+      helper.index(doc, UpdateMessage::NO_COMMIT);
+      if (r.rint(0, 40) == 0) deletes.push_back(id);
+    }
+    helper.commit();
+  }
+  helper.deleteByIds(std::span<const std::string>(deletes));
+
+  using Spec = std::pair<std::string_view, qb::SortDir>;
+  std::vector<std::vector<Spec>> tails = {
+    {{"id_s", qb::ASC}},
+    {{"id_s", qb::DESC}},
+    {{"tag_s", qb::DESC}, {"id_s", qb::ASC}},
+    {{"note_sc", qb::ASC}, {"id_s", qb::DESC}},
+    {{"tail_i", qb::ASC}, {"id_s", qb::ASC}},
+    {{"tail_i", qb::DESC}, {"_docid_", qb::DESC}},
+    {{"_docid_", qb::ASC}},
+    {{"abs(sub(tail_i, 1))", qb::ASC}, {"id_s", qb::ASC}},
+  };
+  std::vector<std::string_view> primaries = {"ties_i", "rand_i", "mono_i",
+                                             "sparse_i", "mv_is"};
+  enum class Filter { NONE, TERM, RANGE, KEYSET };
+  using enum Filter;
+  enum class Route { EXHAUSTIVE, LADDER, COST, FORCED, SEEDED };
+  using enum Route;
+
+  auto run = [&](Route route, std::string_view primary, qb::SortDir primaryDir,
+                 const std::vector<Spec>& tail, Filter filter, int32_t limit,
+                 int64_t pivot) {
+    BestFirstGuard bfGuard(route == EXHAUSTIVE || route == LADDER, route == FORCED);
+    SortPruningGuard pruningGuard(route == EXHAUSTIVE);
+    KeyGatherGuard keyGuard(route == EXHAUSTIVE);
+    SeededGuard seedGuard(route != SEEDED, route == SEEDED);
+    WholeMembershipPlanGuard wholeGuard(true);
+    auto req = localReq(luxirNode->getSearchEngine());
+    req->collection("multi_key_sort");
+    auto& cur = req->topDocs("q").limit(limit).fields({"id_s"});
+    cur.allQuery();
+    auto& mr = cur.mr();
+    if (filter == TERM) {
+      cur.filter(qb::match(mr, "body_w", "alpha"));
+    } else if (filter == RANGE || filter == KEYSET) {
+      auto* val = qb::valI64(mr, pivot);
+      bool desc = primaryDir == qb::DESC;
+      auto before = qb::range(mr, primary, nullptr, desc ? nullptr : val,
+                              nullptr, desc ? val : nullptr);
+      if (filter == RANGE) {
+        cur.filter(before);
+      } else {
+        // [primary, id_s asc] resuming after (pivot, "02000").
+        auto tied = qb::boolean(mr, {qb::range(mr, primary, val, nullptr, val, nullptr),
+                                     qb::range(mr, "id_s", nullptr, qb::valStr(mr, "02000"), nullptr, nullptr)});
+        cur.filter(qb::boolean(mr, {}, {before, tied}));
+      }
+    }
+    qb::sort(cur, primary, primaryDir);
+    for (const auto& [f, dir] : tail) qb::sort(cur, f, dir);
+    req->execute(false);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    return resultIds(*req);
+  };
+
+  int32_t iterations = (int32_t)LuxirTest::scaleTestWork(120);
+  for (int32_t iter = 0; iter < iterations; iter++) {
+    auto primary = primaries[(size_t)r.rint(0, (int)primaries.size() - 1)];
+    auto dir = r.rint(0, 1) == 0 ? qb::ASC : qb::DESC;
+    const auto& tail = tails[(size_t)r.rint(0, (int)tails.size() - 1)];
+    auto filter = (Filter)r.rint(0, 3);
+    int32_t limit = std::array{1, 17, 300, 2000}[(size_t)r.rint(0, 3)];
+    int64_t pivot = primary == "mono_i" ? r.rint(0, nDocs)
+        : primary == "rand_i" ? r.rint(0, 100000) : r.rint(0, 15);
+    auto expected = run(EXHAUSTIVE, primary, dir, tail, filter, limit, pivot);
+    for (Route route : {LADDER, COST, FORCED, SEEDED}) {
+      EXPECT_EQ(expected, run(route, primary, dir, tail, filter, limit, pivot))
+          << "seed=" << seed << " primary=" << primary << " dir=" << (int)dir
+          << " tailFirst=" << tail[0].first << " filter=" << (int)filter
+          << " limit=" << limit << " pivot=" << pivot << " route=" << (int)route;
+    }
+  }
+}
+
 TEST_F(SortCollectorTest, exactDomainSortCostsDecide) {
   using Costs = ExactDomainSortCosts;
   using Phase = ExactDomainSortPhase;
@@ -3859,7 +3999,7 @@ TEST_F(SortCollectorTest, exactDomainCostRouteAcrossSegments) {
   WholeMembershipPlanGuard wholeGuard(true);
   TopDocsFilterFoldGuard foldGuard(true);
   CollectionHelper helper("cost_route_segments");
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(10);
+  helper.getIndexWriter()->setMergeFactor(10);
   constexpr std::array<int32_t, 3> kSegDocs{128 * 512, 64 * 512,
                                             96 * 512 - 200};
   int32_t docId = 0;
@@ -4212,7 +4352,7 @@ TEST_F(SortCollectorTest, segmentKeysEstimateKeysWithinEnvelopes) {
 // pair, one leaf each side of the boundary.
 TEST_F(SortCollectorTest, predictedBottomFollowsHeapAcrossSegments) {
   CollectionHelper helper;
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(10);
+  helper.getIndexWriter()->setMergeFactor(10);
   constexpr int32_t kSegDocs = 64 * 512;
   int32_t docId = 0;
   for (int32_t seg = 0; seg < 2; seg++) {
@@ -4276,7 +4416,7 @@ TEST_F(SortCollectorTest, predictedBottomFollowsHeapAcrossSegments) {
 // missing value satisfies one), it goes last.
 TEST_F(SortCollectorTest, visitOrderPlacesSegmentsWithoutKeysAtMissingEdge) {
   CollectionHelper helper("missing_edge");
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(10);
+  helper.getIndexWriter()->setMergeFactor(10);
   int32_t docId = 0;
   for (bool keyed : {true, false, true}) {
     std::vector<Doc> batch;
@@ -4320,7 +4460,7 @@ TEST_F(SortCollectorTest, segmentVisitOrderKeepsTopKExact) {
   WholeMembershipPlanGuard wholeGuard(true);
   TopDocsFilterFoldGuard foldGuard(true);
   CollectionHelper helper("visit_order");
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(10);
+  helper.getIndexWriter()->setMergeFactor(10);
   constexpr std::array<int32_t, 5> kSegDocs{16 * 512, 16 * 512 - 77, 4 * 512,
                                             512 + 40, 300};
   int32_t docId = 0;
@@ -4410,7 +4550,7 @@ TEST_F(SortCollectorTest, segmentVisitOrderKeepsTopKExact) {
 TEST_F(SortCollectorTest, seededFieldSortMatchesExhaustive) {
   WholeMembershipPlanGuard wholeGuard(true);
   CollectionHelper helper("seeded_sort");
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(10);
+  helper.getIndexWriter()->setMergeFactor(10);
   constexpr int32_t kDocsPerSeg = 5000;
   int32_t docId = 0;
   for (int32_t seg = 0; seg < 2; seg++) {
@@ -4515,10 +4655,10 @@ TEST_F(SortCollectorTest, seededFieldSortMatchesExhaustive) {
     }
   }
 
-  // Route engagement, proven by the activation counter; multi-clause sorts
-  // have no sole column and must decline.
+  // Route engagement, proven by the activation counter; a later clause only
+  // breaks ties, so a multi-clause sort seeds too.
   EXPECT_GT(run(true, false, randAsc, 9, false).activations, 0);
-  EXPECT_EQ(run(true, false, tiesThenRand, 9, false).activations, 0);
+  EXPECT_GT(run(true, false, tiesThenRand, 9, false).activations, 0);
   // Without the force override the two-block corpus can never clear the
   // materiality gate.
   EXPECT_EQ(run(false, false, randAsc, 9, false).activations, 0);
@@ -4596,7 +4736,7 @@ TEST_F(SortCollectorTest, seededFieldSortAntiCorrelationAborts) {
   constexpr int32_t kBigSegDocs = 13 * 4096;
   constexpr int32_t kProbeStart = 12 * 4096;
   CollectionHelper helper("seeded_abort");
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(10);
+  helper.getIndexWriter()->setMergeFactor(10);
   CollectionHelper::UpdateBuilder small;
   for (int32_t i = 0; i < 5000; i++) {
     small.add(flatdoc("id", std::to_string(i), "id_s", std::to_string(i),
@@ -4709,7 +4849,7 @@ void SortCollectorTest::runStringCandidatePruning(int32_t nSegs) {
   WholeMembershipPlanGuard wholeGuard(true);
   {
     CollectionHelper helper;
-    helper.getIndexWriter()->mergePolicy->setMergeFactor(10);
+    helper.getIndexWriter()->setMergeFactor(10);
     constexpr int32_t kDocsPerSeg = 12000;
     std::vector<std::string> deleted;
     int32_t docId = 0;
@@ -4959,7 +5099,7 @@ TEST_F(SortCollectorTest, RandomValuesWithTieBreaking) {
 
   // set the mergeFactor very high to avoid merges during indexing
   // we want many segments to try and get
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(nSegs+1);
+  helper.getIndexWriter()->setMergeFactor(nSegs+1);
   
   // Track expected results: tuples of (value, docid, segment)
   struct DocInfo {

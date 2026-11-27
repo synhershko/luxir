@@ -147,6 +147,7 @@ struct IndexConfig {
   // that shared cap - or from outgrowing pool addressability, which is what it
   // resolves to when the shared cap is unlimited.
   int64_t max_inverter_ram_mb = -1;              // RAM cap (MiB), -1 = auto
+  int64_t max_merge_working_set_mb = 0;          // 0 = the indexing RAM budget
   // Shared indexing RAM cap (MiB) for merge admission and inverter flushing.
   // -1 = auto: half of the node-wide max_ram_mb, or 0 on a read-only node (it
   // never indexes, so it carves out no indexing share).  0 = unlimited.
@@ -265,6 +266,19 @@ struct ReplicationConfig {
   void validate() const;
 };
 
+struct LogConfig {
+  std::string format = "text";  // text | json
+  // Thresholds for the slow-operation lines; <0 disables one, 0 logs every
+  // occurrence. Copied into logs::settings() by LuxirConfig::apply().
+  int64_t slow_search_ms = 1000;
+  int64_t slow_search_source_chars = 1024;  // request JSON in a slow-search line; 0 omits it
+  int64_t slow_index_ms = 5000;
+  int64_t slow_storage_ms = 1000;
+  int64_t rate_limit_ms = 10000;  // gap between two lines of one rate-limited call site
+  int64_t summary_interval_s = 60;  // node activity summary line; 0 disables it
+  void validate() const;
+};
+
 struct LuxirConfig {
   NodeConfig node;
   ReplicationConfig replication;
@@ -283,6 +297,7 @@ struct LuxirConfig {
   int64_t max_ram_mb = -1;
 
   std::string log_level = "info";
+  LogConfig log;
   size_t queryCacheBytes = 64ULL * 1024 * 1024;
   ServerConfig server;
   StoreConfig store;
@@ -302,7 +317,7 @@ struct LuxirConfig {
   /// Normalize and validate config after parsing.
   void normalize();
 
-  /// Apply non-node settings (e.g. spdlog level). Call after parse.
+  /// Apply non-node settings (spdlog level and format, logs::settings()). Call after parse.
   void apply() const;
 };
 

@@ -179,7 +179,7 @@ TEST_F(SourceBackedStoredTest, mergeThatDropsSourcesStoresTheirValues) {
 // source-backed values with the document.
 TEST_F(SourceBackedStoredTest, reorderingMergeKeepsSources) {
   enableSource();
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(1000);
+  helper.getIndexWriter()->setMergeFactor(1000);
   ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "n_i", 1, "title_t", "one"), flatdoc("id", "b", "n_i", 2, "title_t", "two")},
                               UpdateMessage::COMMIT).success);
   ASSERT_TRUE(helper.index(flatdoc("id", "c", "n_i", 3, "title_t", "three"), UpdateMessage::COMMIT).success);
@@ -201,7 +201,7 @@ TEST_F(SourceBackedStoredTest, reorderingMergeKeepsSources) {
 // gathers out of order.
 TEST_F(SourceBackedStoredTest, reorderingMergeThatDropsSourcesStoresTheirValues) {
   enableSource();
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(1000);
+  helper.getIndexWriter()->setMergeFactor(1000);
   ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "n_i", 1, "title_t", "one", "body_ts", vecs("p", "q")),
                                flatdoc("id", "b", "n_i", 2, "title_t", "two")},
                               UpdateMessage::COMMIT)

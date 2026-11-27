@@ -348,7 +348,7 @@ TEST_F(ReplicationFollowerTest, reorderedMergeRestartsAndReplicates) {
   startSource(); startFollower();
   {
     CollectionHelper h(*source, "main");
-    h.getIndexWriter()->mergePolicy->setMergeFactor(1000);
+    h.getIndexWriter()->setMergeFactor(1000);
     SchemaBuilder b;
     b.indexSort("k_i");
     b.set(h.collection());

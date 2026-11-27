@@ -393,7 +393,7 @@ protected:
   void SetUp() override {
     IndexOptionsTest::SetUp();
     helper.clear();
-    helper.getIndexWriter()->mergePolicy->setMergeFactor(1000);
+    helper.getIndexWriter()->setMergeFactor(1000);
     Signal::listen("mergeReorder", [this](void* reordered, void*, void*) -> void* {
       if (*(bool*)reordered) reorders++;
       return nullptr;

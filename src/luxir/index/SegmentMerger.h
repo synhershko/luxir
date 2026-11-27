@@ -51,6 +51,7 @@
 // #define MERGER_DEBUG LOG_DEBUG
 
 #include "luxir/util/Signal.h"
+#include "luxir/util/ScratchFile.h"
 #include "luxir/reader/DocsReader.h"
 
 namespace luxir {
@@ -605,6 +606,9 @@ class SegmentMerger {
   int64_t termPartitionMinBytes;
   int64_t termPartitionMinRangeBytes;
   int32_t termPartitionMaxRanges;
+  // Replay merges whose per-source term ord maps (replayOrdMapBytes) reach
+  // this write them to scratch files instead of the heap.
+  int64_t ordMapSpillMinBytes;
 
   // Reorder: merged root doc n is source doc newToOld[n], packed as
   // (source ord << 32 | local doc). Empty when the merge concatenates its
@@ -710,7 +714,8 @@ public:
                 PostingsWriter& postingsWriter, IndexRamBudget& ramBudget,
                 int64_t termPartitionMinBytes, int64_t termPartitionMinRangeBytes,
                 int32_t termPartitionMaxRanges, const Schema& schema,
-                StoredDictionaryRegistry& storedDictionaries)
+                StoredDictionaryRegistry& storedDictionaries,
+                int64_t ordMapSpillMinBytes = MergeCostModel::ORD_MAP_SPILL_MIN_BYTES)
   : cores(cores), root(SpaceOrdinal::ROOT, liveDocs), postingsWriter(postingsWriter), ramBudget(ramBudget),
     stagedRam(ramBudget, 0),
     schema(schema), storedDictionaries(storedDictionaries),
@@ -718,7 +723,8 @@ public:
     streamBudget(MergeCostModel::streamBudgetForBytes(estimatedOutputBytes)),
     termPartitionMinBytes(termPartitionMinBytes),
     termPartitionMinRangeBytes(termPartitionMinRangeBytes),
-    termPartitionMaxRanges(termPartitionMaxRanges)
+    termPartitionMaxRanges(termPartitionMaxRanges),
+    ordMapSpillMinBytes(ordMapSpillMinBytes)
   {
     assert(cores.size() == liveDocs.size());
     root.preaders.reserve(cores.size());
@@ -958,6 +964,11 @@ private:
     return total;
   }
 
+public:
+  static bool isStoredField(const DecodedFieldRecord& info) {
+    return FieldType::storage(info.type) == FieldType::Storage::BIN && (info.flags & FieldType::STORED) != 0;
+  }
+
   static bool hasOneDimensionalPoints(FieldType::Type type, int32_t flags) {
     return FieldType::isNumericColumn(type) && (flags & FieldType::INDEX_RANGE) != 0;
   }
@@ -988,16 +999,22 @@ private:
     return false;
   }
 
-  static void batchTypeAndFlags(std::span<const MergeFieldInfo> fields, FieldType::Type& type, int32_t& allFlags) {
+  static const DecodedFieldRecord& infoOf(const MergeFieldInfo& field) { return *field.record; }
+  static const DecodedFieldRecord& infoOf(const FieldRecordPtr& record) { return *record; }
+  static const DecodedFieldRecord& infoOf(const DecodedFieldRecord* record) { return *record; }
+
+  template <class Infos>
+  static void batchTypeAndFlags(const Infos& fields, FieldType::Type& type, int32_t& allFlags) {
     type = FieldType::Type::NONE;
     allFlags = 0;
     bool allIndexed = true;
-    for (const auto& field : fields) {
+    for (const auto& entry : fields) {
+      const DecodedFieldRecord& info = infoOf(entry);
       if (type == FieldType::Type::NONE) {
-        type = field.record->type;
+        type = info.type;
       }
-      allFlags |= field.record->flags;
-      if (field.record->numValues != 0 && !(field.record->flags & FieldType::INDEX_DOCS)) allIndexed = false;
+      allFlags |= info.flags;
+      if (info.numValues != 0 && !(info.flags & FieldType::INDEX_DOCS)) allIndexed = false;
     }
     // Numeric postings are an optional complete acceleration of the column.
     // A mode change can leave inputs without postings; their values must not
@@ -1030,12 +1047,42 @@ private:
       // uncompressed chunk, and compression output.  LIGHT_BYTES covers fixed
       // stream/mono scratch, the small compress-bound overhead above 1x and a
       // ZSTD source's decompression context; a ZSTD output adds its
-      // compression context.
+      // compression context.  A merge that drops the inputs' sources reads
+      // source-backed values out of them: one source cursor at a time, or one
+      // per such input under a reorder.
+      int64_t sourceCursors = 0;
+      if (space.ordinal == SpaceOrdinal::ROOT && !droppedSources.empty()) {
+        for (const auto& field : fields) {
+          if (droppedSources[(size_t)field.seg->ord]) sourceCursors++;
+        }
+        if (!reorder) sourceCursors = std::min<int64_t>(sourceCursors, 1);
+      }
       return MergeCostModel::storedFieldsBytes(maxChunkBytes)
           + StoredChunkCompressor::contextBytes(format, maxChunkBytes)
-          + (reorder ? MergeCostModel::reorderStoredBytes(root.maxDoc, reorderStoredRamBytes) : 0);
+          + (reorder ? MergeCostModel::reorderStoredBytes(root.maxDoc, reorderStoredRamBytes) : 0)
+          + sourceCursors * MergeCostModel::sourceCursorBytes(schema.source.blockBytes);
     }
+    return estimateFieldCost(fields, {space.maxDoc, ordMapSpillMinBytes, space.ordinal == SpaceOrdinal::ROOT,
+                                      postingsWriter.idFilterOptions, reorder, reorderPositionsWindowBytes});
+  }
 
+  // Merge-wide inputs to a field's cost, beside its sources' infos.
+  struct FieldCostContext {
+    int64_t mergedMaxDoc;
+    int64_t ordMapSpillMinBytes = MergeCostModel::ORD_MAP_SPILL_MIN_BYTES;
+    bool rootSpace = false;
+    IdFilter::Options idFilter;
+    // The merge writes its documents in index sort order (root space only):
+    // each field adds its reorder scratch (see reorderTermBytes).
+    bool reorder = false;
+    int64_t reorderPositionsWindowBytes = MergeCostModel::REORDER_POSITIONS_WINDOW_BYTES;
+  };
+
+  // RAM a non-stored field's merge holds at its peak, from its sources' infos
+  // (MergeFieldInfo or FieldRecordPtr). Merge selection prices candidates with
+  // it before a merger exists.
+  template <class Infos>
+  static int64_t estimateFieldCost(const Infos& fields, const FieldCostContext& context) {
     FieldType::Type type;
     int32_t allFlags;
     batchTypeAndFlags(fields, type, allFlags);
@@ -1045,29 +1092,32 @@ private:
     int64_t docsWithField = 0;
     int64_t totalTermFreq = 0;
     int64_t synthesizedPointValues = 0;
+    int64_t sourceTerms = 0;
     bool ordColumn = true;
     bool replay = false;
     int64_t maxSynthesizedRun = 0;
-    for (const auto& field : fields) {
-      ordColumn = ordColumn && mergesOrdColumn(*field.record);
-      replay = replay || replaysOrdColumn(*field.record);
-      docsWithField += field.record->docsWithField;
-      auto values = field.record->numValues;
+    for (const auto& entry : fields) {
+      const DecodedFieldRecord& info = infoOf(entry);
+      sourceTerms += info.indexedTotals().numTerms;
+      ordColumn = ordColumn && mergesOrdColumn(info);
+      replay = replay || replaysOrdColumn(info);
+      docsWithField += info.docsWithField;
+      auto values = info.numValues;
       numValues += values;
-      totalTermFreq += field.record->indexedTotals().sumTotalTermFreq;
-      if (!field.record->points()) {
+      totalTermFreq += info.indexedTotals().sumTotalTermFreq;
+      if (!info.points()) {
         synthesizedPointValues += values;
         maxSynthesizedRun = std::max(maxSynthesizedRun, values);
       }
     }
     // A reorder pools every point to re-sort it, draining one source run at
     // a time (a synthesized run is held while it drains).
-    if (reorder) synthesizedPointValues = numValues + maxSynthesizedRun;
+    if (context.reorder) synthesizedPointValues = numValues + maxSynthesizedRun;
     // Reorder scratch: buffered postings of the largest term (indexed fields),
     // a norm per merged doc (text) or a value rank per merged doc (columns).
-    int64_t maxDoc = root.maxDoc;
+    int64_t maxDoc = context.mergedMaxDoc;  // a reorder has only the root space
     int64_t reorderBytes = 0;
-    if (reorder) {
+    if (context.reorder) {
       if (allFlags & FieldType::INDEX_DOCS) {
         // The largest term's docs, bounded by the docs with the field. A
         // unique id has at most one doc per source (older copies are
@@ -1075,7 +1125,7 @@ private:
         int64_t termDocs = std::min(docsWithField, maxDoc);
         if (type == FieldType::Type::ID) termDocs = std::min(termDocs, (int64_t)fields.size());
         reorderBytes += MergeCostModel::reorderTermBytes(termDocs, totalTermFreq,
-            FieldType::hasPositions(allFlags), reorderPositionsWindowBytes);
+            FieldType::hasPositions(allFlags), context.reorderPositionsWindowBytes);
       }
       // A norm per merged doc (text) or a source value rank per merged doc
       // (columns). An indexed field without a column uses no ranks; its
@@ -1093,9 +1143,11 @@ private:
           ? MergeCostModel::geoPointsBytes(numValues)
           : hasRangePoints(type, allFlags)
             ? MergeCostModel::rangePointsBytes(numValues) : 0;
-    if (type == FieldType::ID && space.ordinal == SpaceOrdinal::ROOT) {
-      rebuiltBytes += (int64_t)IdFilter::buildBytes(postingsWriter.idFilterOptions, (uint64_t)space.maxDoc);
+    if (type == FieldType::ID && context.rootSpace) {
+      rebuiltBytes += (int64_t)IdFilter::buildBytes(context.idFilter, (uint64_t)context.mergedMaxDoc);
     }
+    int64_t termIndexBytes = (allFlags & FieldType::INDEX_DOCS) != 0
+        ? MergeCostModel::termIndexBytes(sourceTerms, Postings::TERMS_BLOCK_SIZE) : 0;
 
     if (storage == FieldType::Storage::TERMS && (allFlags & FieldType::INDEX_DOCS) != 0
         && ordColumn) {
@@ -1103,29 +1155,33 @@ private:
       // only per-source term ord maps.
       if (replay) {
         int64_t mapBytes = 0;
-        for (const auto& field : fields) {
-          mapBytes += (field.record->indexedTotals().numTerms + 1) * sizeof(uint32_t);
+        for (const auto& entry : fields) mapBytes += (infoOf(entry).indexedTotals().numTerms + 1) * (int64_t)sizeof(uint32_t);
+        // Spilled maps are mapped page cache; the heap keeps a write buffer each.
+        if (mapBytes >= context.ordMapSpillMinBytes) {
+          mapBytes = (int64_t)fields.size() * (int64_t)ScratchFile::DEFAULT_BUFFER_BYTES;
         }
         // Mapped source runs stream directly; only maps and codec plans grow.
         int64_t blocks = (numValues + OrdColumnFormat::BLOCK_SIZE - 1) / OrdColumnFormat::BLOCK_SIZE;
         return mapBytes + (int64_t)fields.size() * sizeof(std::vector<uint32_t>)
             + blocks * (2 * sizeof(OrdColumnFormat::PredictedBlockPlan))
-            + MergeCostModel::LIGHT_BYTES + rebuiltBytes + reorderBytes;
+            + MergeCostModel::LIGHT_BYTES + rebuiltBytes + reorderBytes + termIndexBytes;
       }
       // Single-valued columns hold the term-order -> doc-order transposition
       // in RAM until the postings pass finishes: OrdCollector's
       // ords[mergedMaxDoc] (int32).
-      return (int64_t)space.maxDoc * 4
-          + MergeCostModel::LIGHT_BYTES + rebuiltBytes + reorderBytes;
+      return context.mergedMaxDoc * 4
+          + MergeCostModel::LIGHT_BYTES + rebuiltBytes + reorderBytes + termIndexBytes;
     }
     if (storage == FieldType::Storage::TEXT && (allFlags & FieldType::INDEX_DOCS) != 0) {
       // Text postings stream. What accumulates is the norms build (roughly one
       // byte per doc-with-field plus its DocStream).
-      return docsWithField * 2 + MergeCostModel::LIGHT_BYTES + rebuiltBytes + reorderBytes;
+      return docsWithField * 2 + MergeCostModel::LIGHT_BYTES + rebuiltBytes + reorderBytes + termIndexBytes;
     }
     // Int/str/vector columns and stored fields stream through fixed block buffers.
-    return MergeCostModel::LIGHT_BYTES + rebuiltBytes + reorderBytes;
+    return MergeCostModel::LIGHT_BYTES + rebuiltBytes + reorderBytes + termIndexBytes;
   }
+
+private:
 
   // In postings and values processed. A merged term is a heap step over the
   // sources plus per-term encoding, worth many postings.
@@ -1926,12 +1982,85 @@ private:
     void operator()() const {}
   };
 
+  // Bytes of the per-source term ord maps a replay merge builds.
+  static int64_t replayOrdMapBytes(std::span<MergeFieldInfo*> fields) {
+    int64_t bytes = 0;
+    for (auto* field : fields) bytes += (field->record->indexedTotals().numTerms + 1) * (int64_t)sizeof(uint32_t);
+    return bytes;
+  }
+
+  // Per-source maps from a source term ord (slot ord + 1; slot 0 is unused)
+  // to the merged term ord, for a replay merge. The term walk visits each
+  // source's terms in increasing ord, so a map is written append-only and,
+  // when spilled, streams to a scratch file that is mapped for the column
+  // write: the heap then holds only a write buffer per source.
+  class ReplayOrdMaps {
+    std::vector<std::vector<uint32_t>> heap;
+    std::vector<std::unique_ptr<ScratchFile>> files;
+    std::vector<int64_t> slots;  // per source: map length (nTerms + 1)
+    std::vector<int64_t> next;   // per source: next slot to write (spilled)
+    std::vector<std::span<const uint32_t>> maps;
+
+    void appendZeros(size_t idx, int64_t upTo) {
+      static constexpr uint32_t ZEROS[256] = {};
+      while (next[idx] < upTo) {
+        int64_t n = std::min<int64_t>(upTo - next[idx], 256);
+        files[idx]->append(ZEROS, (size_t)n * sizeof(uint32_t));
+        next[idx] += n;
+      }
+    }
+
+  public:
+    ReplayOrdMaps(std::span<MergeFieldInfo*> fields, bool spill) {
+      for (auto* field : fields) slots.push_back(field->record->indexedTotals().numTerms + 1);
+      if (!spill) {
+        for (int64_t n : slots) heap.emplace_back((size_t)n);
+        return;
+      }
+      for (size_t i = 0; i < slots.size(); i++) {
+        files.push_back(std::make_unique<ScratchFile>());
+        next.push_back(0);
+      }
+    }
+
+    bool spilled() const { return !files.empty(); }
+
+    void set(size_t idx, int64_t sourceOrd, uint32_t termOrd) {
+      int64_t slot = sourceOrd + 1;
+      assert(slot > 0 && slot < slots[idx]);
+      if (!spilled()) {
+        heap[idx][(size_t)slot] = termOrd;
+        return;
+      }
+      assert(slot >= next[idx]);
+      appendZeros(idx, slot);
+      files[idx]->append(&termOrd, sizeof(termOrd));
+      next[idx] = slot + 1;
+    }
+
+    // Completes every map; call once the term walk is done.
+    void finish() {
+      maps.clear();
+      for (size_t i = 0; i < slots.size(); i++) {
+        if (!spilled()) {
+          maps.emplace_back(heap[i]);
+          continue;
+        }
+        appendZeros(i, slots[i]);
+        auto bytes = files[i]->map();
+        maps.emplace_back((const uint32_t*)bytes.data(), bytes.size() / sizeof(uint32_t));
+      }
+    }
+
+    std::span<const uint32_t> operator[](size_t idx) const { return maps[idx]; }
+  };
+
   // onTerm runs after each merged term is written.
   template<DocsEnumTier Tier, bool Array = false, typename OnTerm = NoTermHook>
   void mergeTermsTier(TextWriter& textWriter, std::span<MergeFieldInfo*> compactFields,
                       OrdCollector* ordCollector, const std::optional<std::string>& lower,
                       const std::optional<std::string>& upper, MemPool& pool,
-                      std::vector<std::vector<uint32_t>>* ordMaps = nullptr,
+                      ReplayOrdMaps* ordMaps = nullptr,
                       OnTerm onTerm = {}) {
     struct TermsEnumIdx {
       TermsEnum tenum;
@@ -1991,7 +2120,7 @@ private:
           } else if constexpr (Tier == DocsEnumTier::DOCS) {
             BasicDocsEnum<Tier> docsEnum(entry.tenum);
             if constexpr (Array) {
-              (*ordMaps)[entry.idx][(size_t)entry.tenum.ord() + 1] = (uint32_t)termOrd;
+              ordMaps->set(entry.idx, entry.tenum.ord(), (uint32_t)termOrd);
             }
             for (int32_t doc = docsEnum.nextDoc(); doc != INT_MAX; doc = docsEnum.nextDoc()) {
               int32_t mapped = seg.remap[(size_t)doc];
@@ -2007,7 +2136,7 @@ private:
           BasicDocsEnum<Tier> docsEnum(entry.tenum);
           if constexpr (Tier == DocsEnumTier::DOCS) {
             if constexpr (Array) {
-              (*ordMaps)[entry.idx][(size_t)entry.tenum.ord() + 1] = (uint32_t)termOrd;
+              ordMaps->set(entry.idx, entry.tenum.ord(), (uint32_t)termOrd);
               const auto& seg = *compactFields[entry.idx]->seg;
               for (int32_t doc = docsEnum.nextDoc(); doc != INT_MAX; doc = docsEnum.nextDoc()) {
                 auto [mapped, deleted] = seg.remapDocId(doc);
@@ -2070,7 +2199,7 @@ private:
   // disk rather than being copied into another merge-time collector.
   class MergedSourceOrds {
     std::span<MergeFieldInfo*> fields;
-    const std::vector<std::vector<uint32_t>>& maps;
+    const ReplayOrdMaps& maps;
     int32_t maxDoc;
     int32_t docCount = 0;
     bool multi = false;
@@ -2112,7 +2241,7 @@ private:
 
   public:
     MergedSourceOrds(std::span<MergeFieldInfo*> fields,
-                    const std::vector<std::vector<uint32_t>>& maps, int32_t maxDoc)
+                     const ReplayOrdMaps& maps, int32_t maxDoc)
         : fields(fields), maps(maps), maxDoc(maxDoc) {
       for (auto* field : fields) {
         const auto& info = *field->record;
@@ -2151,8 +2280,8 @@ private:
   class ReorderedSourceOrds {
     struct Source {
       OrdColReader column;
-      const std::vector<uint32_t>& map;
-      Source(PostingsReader& reader, const DecodedFieldRecord& info, const std::vector<uint32_t>& map)
+      std::span<const uint32_t> map;
+      Source(PostingsReader& reader, const DecodedFieldRecord& info, std::span<const uint32_t> map)
           : column(reader, info), map(map) {}
     };
     std::vector<std::unique_ptr<Source>> sources;  // by source ord; null without the field
@@ -2163,7 +2292,7 @@ private:
 
   public:
     ReorderedSourceOrds(std::span<MergeFieldInfo*> fields,
-                       const std::vector<std::vector<uint32_t>>& maps,
+                       const ReplayOrdMaps& maps,
                        const std::vector<uint64_t>& newToOld, size_t sourceCount, int32_t maxDoc)
         : sources(sourceCount), newToOld(newToOld), ranks((size_t)maxDoc, -1) {
       for (size_t idx = 0; idx < fields.size(); idx++) {
@@ -2263,16 +2392,19 @@ private:
   void LUXIR_NOINLINE mergeOrdColumnByReplay(
       std::span<MergeFieldInfo*> fields, PostingsWriter::IndexFieldInfo& output,
       MemPool& pool) {
-    std::vector<std::vector<uint32_t>> ordMaps;
-    for (auto* field : fields) {
-      ordMaps.emplace_back((size_t)field->record->indexedTotals().numTerms + 1);
-    }
-    TextWriter textWriter(postingsWriter);
-    textWriter.startField(output.space, output);
-    mergeTermsTier<DocsEnumTier::DOCS, true>(textWriter, fields, nullptr,
-        std::nullopt, std::nullopt, pool, &ordMaps);
-    auto written = textWriter.endField();
+    ReplayOrdMaps ordMaps(fields, replayOrdMapBytes(fields) >= ordMapSpillMinBytes);
+    // Scoped so its term index is freed before the column write.
+    auto written = [&] {
+      TextWriter textWriter(postingsWriter);
+      textWriter.startField(output.space, output);
+      mergeTermsTier<DocsEnumTier::DOCS, true>(textWriter, fields, nullptr,
+          std::nullopt, std::nullopt, pool, &ordMaps);
+      return textWriter.endField();
+    }();
 
+    ordMaps.finish();
+    bool spilled = ordMaps.spilled();
+    Signal::emit("mergeOrdColumnByReplay", &output, &spilled);
     if (reorder) {
       ReorderedSourceOrds ords(fields, ordMaps, newToOld, root.segs.size(), root.maxDoc);
       BasicOrdColWriter<ReorderedSourceOrds> writer(pool, postingsWriter, output.space, output.header.flags, ords);
@@ -2705,6 +2837,14 @@ private:
       std::vector<BasicBKDWriter<BKDInt64Traits>::Point> rangePoints;
       bool rebuildGeo = hasGeoPoints(type, allFlags);
       bool rebuildRange = hasRangePoints(type, allFlags);
+      if (rebuildGeo || rebuildRange) {
+        // Upper bound (deleted docs drop out): no growth doubling. A range
+        // point is a (min, max) value pair.
+        int64_t values = 0;
+        for (auto* field : compactFields) values += field->record->numValues;
+        if (rebuildGeo) geoPoints.reserve((size_t)values);
+        else rangePoints.reserve((size_t)(values / 2));
+      }
       auto column = mergeIntCol(space, sortedFields, type,
                                 rebuildGeo ? &geoPoints : nullptr,
                                 rebuildRange ? &rangePoints : nullptr);

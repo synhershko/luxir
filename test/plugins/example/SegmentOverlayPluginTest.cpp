@@ -166,7 +166,7 @@ TEST_F(SegmentOverlayPluginTest, badDefinitionsFailTheSchemaRequest) {
 // the overlay files named by the manifest survive the round trip and open lazily.
 TEST_F(SegmentOverlayPluginTest, restartKeepsCoveredOverlaysAndBackfillsTheRest) {
   CollectionHelper helper(*LuxirTest::luxirNode, "overlay_restart");
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(100);  // keep the segments apart
+  helper.getIndexWriter()->setMergeFactor(100);  // keep the segments apart
   for (int i = 0; i < 10; i++) addSegment(helper, std::format("s{}_", i), 2);
   setSchema(helper, FIELDS);
   addSegment(helper, "late", 2);
