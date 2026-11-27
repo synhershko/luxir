@@ -267,6 +267,7 @@ TEST_F(MergeLimitsTest, workingSetGatePricesIndexSortReorder) {
     setMergePolicy(helper, R"({"params":{"merge_factor":2}})");
     helper.getIndexWriter()->maxMergeWorkingSetBytes = MergeCostModel::REORDER_STORED_RAM_BYTES / 2;
     addSegments(helper, "a", 2);
-    EXPECT_EQ(sorted ? std::vector<int32_t>{2, 2} : std::vector<int32_t>{4}, liveDocs(helper)) << sorted;
+    std::vector<int32_t> expected = sorted ? std::vector<int32_t>{2, 2} : std::vector<int32_t>{4};
+    EXPECT_EQ(expected, liveDocs(helper)) << sorted;
   }
 }
