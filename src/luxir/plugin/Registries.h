@@ -3,6 +3,7 @@
 
 #pragma once
 #include "luxir/analysis/AnalysisRegistry.h"
+#include "luxir/index/MergePolicyRegistry.h"
 #include "luxir/index/SegmentOverlayRegistry.h"
 #include "luxir/plugin/Plugin.h"
 #include "luxir/search/HitDecorator.h"
@@ -34,6 +35,8 @@ struct Registries {
   HitDecoratorRegistry& hitDecorators;
   // Per-segment overlays, selected per collection (SchemaDef.segment_overlays).
   SegmentOverlayRegistry& segmentOverlays;
+  // Segment merge policies, selected per collection (SchemaDef.merge_policy).
+  MergePolicyRegistry& mergePolicies;
 
   static Registries global();
   // Freezes every registry.
