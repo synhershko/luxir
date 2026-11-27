@@ -14,6 +14,7 @@
 #include "FieldType.h"
 #include "FieldSignature.h"
 #include "SchemaBinding.h"
+#include "SourceSettings.h"
 #include "luxir/store/OutputStream.h"
 #include "luxir/index/SegmentOverlayRegistry.h"
 
@@ -82,6 +83,7 @@ public:
   // column's order (see SegmentMerger). Empty keeps arrival order.
   std::string indexSortField;
   api::SchemaDef::IndexSort::Order indexSortOrder = api::SchemaDef::IndexSort::Order::ASC;
+  SourceSettings source;      // the document source store, from stored_resources._source_
   // Introduction generations for declared concrete and template representations.
   std::map<std::string, api::SchemaVersion, std::less<>> introducedGen;
   // Nonfatal notes from the schema update that produced this schema, for its

@@ -246,6 +246,12 @@ locations, browse `src/luxir/<area>/`.
      carried into tasks by `FanoutScope` (`bindIoContext`), counted by `SegmentCore` acquires and
      reported in the profile
    - Note: segment readers/writers live in `reader/` (`PostingsReader`) and `index/` (`PostingsWriter`), not in `store/`.
+   - The optional `_source_` store (`docs/design/source-store.md`): `src/luxir/source/` holds the
+     schema-free file format (`SourceFormat`), the per-segment map (`SourceMap`), the
+     includes/excludes filter (`SourceFilter`) and the JSON byte helpers; `index/SourceWriter`
+     writes a flush's file, `index/SourceMerge` is the merge layout over a relocation seam,
+     `reader/SourceReader` fetches lazily, and `store/SourceFiles.h` names the files
+     (`v<seq>.<epoch>`, `s<seg>.<epoch>__S<gen>`) that `SegInfo::sharedFiles` holds by reference.
 
 8. **Schema** (`src/luxir/schema/`)
    - `LogicalField`: Primary, variants, and search/value bindings;
