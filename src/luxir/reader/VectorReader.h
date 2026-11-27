@@ -5,12 +5,16 @@
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
+#include <memory>
 #include <vector>
 #include <format>
 #include <span>
 #include <stdexcept>
 #include "StrColReader.h"
 #include "luxir/codec/VectorCodec.h"
+#include "luxir/store/AcquireRound.h"
+#include "luxir/util/IoContext.h"
 #include "luxir/util/MemPool.h"
 #include "luxir/util/screaming.h"
 
@@ -38,6 +42,9 @@ class VectorReader {
   };
   mutable std::vector<Held> held;
   mutable HeldRange single;
+  // Keeps the file open while a batch a request stopped waiting for is still
+  // in flight (see Pending); null for a reader that never acquires by range.
+  std::shared_ptr<const void> owner;
   static constexpr size_t RELEASE_BEHIND = 16;
 
   const char* heldRow(int64_t valueRank) const {
@@ -56,6 +63,8 @@ class VectorReader {
     // Not acquired ahead: one blocking range read. It is kept apart, so a row
     // read this way never shadows a wider range that covers its neighbours.
     single = column.valuesFile()->acquire(ByteRange{offset, length});
+    countAcquire(length);
+    countAcquireRound();
     return single.getData();
   }
 
@@ -78,10 +87,15 @@ public:
     return (VectorEncoding)(bytes ? bytes->vectorEncoding : 0);
   }
 
-  VectorReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, Values values = Values::WHOLE)
+  /// `owner` keeps the segment's files open (IndexReader::Segment::segmentCoreShared()):
+  /// a DEFERRED reader needs it, since a batch whose wait ended at the request
+  /// deadline completes later.
+  VectorReader(PostingsReader& reader, const DecodedFieldRecord& fieldInfo, Values values = Values::WHOLE,
+               std::shared_ptr<const void> owner = {})
     : column(reader, fieldInfo, values == Values::DEFERRED),
       vectorEncoding(encodingOf(fieldInfo)),
-      dimensions(0) {
+      dimensions(0),
+      owner(std::move(owner)) {
     if (!vcodec::valid((int32_t)vectorEncoding) || !column.isFixedSize()) {
       throw std::runtime_error(std::format(
         "vector field '{}' has an unsupported column layout (encoding {})",
@@ -126,13 +140,52 @@ public:
   /// next acquire(): use it at once.
   void acquire(std::span<const ByteRange> ranges) {
     if (ranges.empty()) return;
-    auto holds = column.valuesFile()->acquireAll(ranges);
+    auto holds = Pending(*this, ranges).wait();
     for (size_t i = 0; i < ranges.size(); i++) {
       auto it = std::upper_bound(held.begin(), held.end(), ranges[i].offset,
           [](uint64_t value, const Held& entry) { return value < entry.offset; });
       held.insert(it, Held{ranges[i].offset, std::move(holds[i])});
     }
   }
+
+  /// One batch of value ranges acquired for the request this thread works
+  /// for, as the search's declared reads are: an AcquireRound that ends at the
+  /// request's storage deadline (IoContext::waitDeadline) with
+  /// DeadlineExceededError, or when the request is cancelled with
+  /// RequestCancelledError. The batch is issued at construction and counted
+  /// in the request's IoCounters; wait() counts one round. A batch left in
+  /// flight, because its wait ended early or nobody waited, keeps its holds
+  /// and the reader's owner alive until it completes, so the reader and this
+  /// object may go away first. Without a request the wait ends with the batch.
+  class Pending {
+    std::shared_ptr<AcquireRound> round;
+    std::shared_ptr<std::vector<HeldRange>> holds;
+
+  public:
+    Pending() = default;
+    Pending(const VectorReader& reader, std::span<const ByteRange> ranges) {
+      const IoContext* io = IoContext::current();
+      round = io ? AcquireRound::create(io->waitDeadline(), io->stop) : AcquireRound::create();
+      holds = std::make_shared<std::vector<HeldRange>>();
+      round->keep(holds);
+      if (reader.owner) round->keep(reader.owner);
+      uint64_t bytes = 0;
+      for (const auto& range : ranges) bytes += range.length;
+      countAcquire(bytes, ranges.size());
+      round->acquire(*reader.file(), ranges, [into = holds.get()](std::vector<HeldRange>&& acquired) {
+        *into = std::move(acquired);
+      });
+    }
+
+    bool issued() const { return round != nullptr; }
+
+    /// Waits once; the holds in the order requested.
+    std::vector<HeldRange> wait() {
+      countAcquireRound();
+      if (auto failure = std::exchange(round, nullptr)->wait()) std::rethrow_exception(failure);
+      return std::move(*holds);
+    }
+  };
 
   int64_t numVectors() const { return column.numValues(); }
 

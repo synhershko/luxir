@@ -42,7 +42,6 @@
 #include "luxir/api/luxir_types.hpp"
 #include "luxir/reader/AuxReader.h"
 #include "luxir/reader/PostingsReader.h"
-#include "luxir/store/AcquireJoin.h"
 #include "luxir/reader/ColumnShape.h"
 #include "luxir/reader/OwnershipMapper.h"
 #include "luxir/search/OwnershipRelation.h"
@@ -1169,7 +1168,8 @@ public:
         if (const auto* info = segInfos.at(i); info && info->bytesColumn()) {
           // Fixed-stride vector column. numVectors == #docs-with-field for
           // single-valued, or the total vector count for multi-valued.
-          VectorReader vr(reader.segments()[i].postingsReader(), *info, VectorReader::Values::DEFERRED);
+          VectorReader vr(reader.segments()[i].postingsReader(), *info, VectorReader::Values::DEFERRED,
+                          reader.segments()[i].segmentCoreShared());
           segCount = vr.numVectors();
           if (segCount > 0) {
             if (!VectorScorer::isScorable(vr.encoding(), metric)) {
@@ -1364,7 +1364,7 @@ public:
               auto live = seg.liveDocsShared();
               const auto& bitmap = live->rankLiveBitmap(query.getField(), [&]() {
                 const auto& info = *segInfos.at(i);
-                VectorReader vr(seg.postingsReader(), info, VectorReader::Values::DEFERRED);
+                VectorReader vr(seg.postingsReader(), info, VectorReader::Values::DEFERRED, seg.segmentCoreShared());
                 return buildRankLiveBitmap(seg, vr, segCount);
               });
               rankLivePerSeg[i] = std::shared_ptr<const RankLiveBitmap>(std::move(live), &bitmap);
@@ -1504,7 +1504,7 @@ public:
         auto& seg = reader.segments()[i];
         DocSet* domain = sourceDomain[i];
         const auto& info = *segInfos.at(i);
-        VectorReader vr(seg.postingsReader(), info, VectorReader::Values::DEFERRED);
+        VectorReader vr(seg.postingsReader(), info, VectorReader::Values::DEFERRED, seg.segmentCoreShared());
         if (KnnPlanner::borrowDomain(planSegments[i])) {
           static_assert(std::endian::native == std::endian::little);
           ranks.bits = {(const uint8_t*)((BitDocSet*)domain)->bits().words,
@@ -2600,18 +2600,19 @@ public:
       // tuning.scanWindowBytes, whole vectors, aligned to multiples of the
       // window: each window is one held range, and the windows of the next
       // tuning.scanAheadBytes are acquired asynchronously before it is
-      // needed, so their fetches run together and overlap scoring. Ranks may
+      // needed, so their fetches run together and overlap scoring. Each wait
+      // ends at the request's storage deadline (VectorReader::Pending). Ranks may
       // move anywhere; an ascending scan loads each window once. A sparser
       // walk reads vector by vector, and RowReadAhead acquires the exact
       // vectors of each batch ahead (readAhead()), so it fetches only what it
       // reads rather than windows it mostly skips.
       class ScanWindows {
-        // The hold is declared before the join, which waits for the batch
-        // in flight on destruction.
+        // A window not waited for yet is pending; a batch left in flight
+        // keeps its own holds and the segment alive (VectorReader::Pending).
         struct Slot {
           int64_t window;
+          VectorReader::Pending pending;
           HeldRange hold;
-          std::unique_ptr<AcquireJoin> join;
         };
 
         VectorReader& vr;
@@ -2627,9 +2628,7 @@ public:
         void issue(int64_t window) {
           int64_t from = window * rows;
           ByteRange range = vr.windowRange(from, std::min(numVals, from + rows));
-          auto& slot = slots.emplace_back(Slot{window, {}, std::make_unique<AcquireJoin>()});
-          slot.join->acquire(*vr.file(), std::span<const ByteRange>(&range, 1),
-              [&slot](std::vector<HeldRange>&& holds) { slot.hold = std::move(holds[0]); });
+          slots.push_back(Slot{window, VectorReader::Pending(vr, std::span<const ByteRange>(&range, 1)), {}});
           issued = window;
         }
 
@@ -2642,7 +2641,7 @@ public:
           }
           for (int64_t w = issued + 1; w <= std::min(last, window + aheadWindows); w++) issue(w);
           auto& slot = slots.front();
-          slot.join->wait();
+          if (slot.pending.issued()) slot.hold = std::move(slot.pending.wait()[0]);
           begin = window * rows;
           end = std::min(numVals, begin + rows);
           base = slot.hold.getData();
@@ -2953,7 +2952,7 @@ public:
           result.boundedSelection = VectorSelection::COMPLETE;
           return result;
         }
-        VectorReader vr(seg.postingsReader(), *segInfo, VectorReader::Values::DEFERRED);
+        VectorReader vr(seg.postingsReader(), *segInfo, VectorReader::Values::DEFERRED, seg.segmentCoreShared());
         int64_t numVectors = vr.numVectors();
         if (numVectors == 0) {
           result.boundedSelection = VectorSelection::COMPLETE;
@@ -3736,7 +3735,8 @@ private:
       std::optional<VectorReader::Iterator> docs;
       if constexpr (Groups) if (!exact) {
         const auto& info = *segInfos.at((size_t)segOrd);
-        column.emplace(reader.segments()[(size_t)segOrd].postingsReader(), info, VectorReader::Values::DEFERRED);
+        auto& seg = reader.segments()[(size_t)segOrd];
+        column.emplace(seg.postingsReader(), info, VectorReader::Values::DEFERRED, seg.segmentCoreShared());
         if (column->multiValued()) docs.emplace(column->strColReader());
       }
       auto guard = MemPool::threadLocalPoolGuard();
@@ -3813,7 +3813,8 @@ private:
           auto [b, e] = buckets[bucket];
           int32_t segOrd = records[selected[b]].hit.segOrd;
           const auto& info = *segInfos.at((size_t)segOrd);
-          VectorReader column(reader.segments()[(size_t)segOrd].postingsReader(), info, VectorReader::Values::DEFERRED);
+          auto& seg = reader.segments()[(size_t)segOrd];
+          VectorReader column(seg.postingsReader(), info, VectorReader::Values::DEFERRED, seg.segmentCoreShared());
           if (column.dims() != dims) {
             throw std::runtime_error(std::format(
               "KnnQuery: query vector dims {} do not match segment dims {}", dims, column.dims()));

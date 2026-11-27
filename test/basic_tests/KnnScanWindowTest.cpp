@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <map>
 #include <atomic>
@@ -19,6 +20,7 @@
 #include "luxir/store/FileIOException.h"
 #include "luxir/store/StorageRegistry.h"
 #include "luxir/index/PostingsWriter.h"
+#include "luxir/util/IoContext.h"
 #include "luxir/util/Uuid.h"
 #include "luxir/util/luxir_util.h"
 #include "test/CollectionHelper.h"
@@ -34,7 +36,8 @@ using namespace luxir::test;
 namespace {
 
 // A lazy view of a local file (its holds are not free) that logs the ranges
-// acquired from it. Batches complete from another thread, and can be made to fail.
+// acquired from it. Batches complete from another thread, and can be made to
+// fail or to stall until released.
 class LoggedLazyFile : public InputFile {
   std::shared_ptr<InputFile> inner;
   std::mutex mutex;
@@ -44,6 +47,7 @@ class LoggedLazyFile : public InputFile {
 
 public:
   std::atomic<bool> failing = false;
+  std::atomic<bool> stalled = false;
 
   explicit LoggedLazyFile(std::shared_ptr<InputFile> inner) : inner(std::move(inner)) {}
 
@@ -62,6 +66,7 @@ public:
     batches.push_back(copy.size());
     acquired.insert(acquired.end(), copy.begin(), copy.end());
     workers.emplace_back([this, copy = std::move(copy), done = std::move(done)]() mutable {
+      while (stalled) std::this_thread::sleep_for(std::chrono::milliseconds(1));
       std::vector<HeldRange> holds;
       std::exception_ptr failure;
       try {
@@ -433,4 +438,43 @@ TEST(KnnScanWindowTest, ivfRescoreAcquiresCandidatesInBatches) {
     for (const auto& range : ranges) EXPECT_EQ(16u, range.length);  // single vectors, not the column
     EXPECT_FALSE(file->batchSizes().empty());
   }
+}
+
+// A request's vector reads end at its storage deadline, as its declared reads
+// do, and a batch left in flight completes without the reader that issued it.
+TEST(KnnScanWindowTest, vectorReadsEndAtTheRequestDeadline) {
+  auto path = std::filesystem::temp_directory_path() / ("luxir-knnwin-" + newUuid());
+  auto cleanup = scope_guard([&] { std::filesystem::remove_all(path); });
+  LuxirConfig config;
+  config.store.backend = "fs";
+  config.store.data_dir = path.string();
+  config.store.layers = {"knn_logged_lazy"};
+  {
+    LuxirNode node(config);
+    indexCorpus(node);
+  }
+  LuxirNode node(config);
+  CollectionHelper h(node, "main");
+  auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+  auto& segment = reader->segments()[0];
+  const auto* info = segment.postingsReader().fieldInfo("dense_v");
+  ASSERT_TRUE(info && info->bytesColumn());
+  auto* file = static_cast<LoggedLazyFile*>(segment.postingsReader().core().getFile(info->bytesColumn()->values.location.filenum()));
+  auto read = [&]() {
+    VectorReader vr(segment.postingsReader(), *info, VectorReader::Values::DEFERRED, segment.segmentCoreShared());
+    EXPECT_TRUE(vr.deferred());
+    ByteRange range = vr.windowRange(0, 2);
+    vr.acquire(std::span<const ByteRange>(&range, 1));
+    return vr.rowAtRank(1).size();
+  };
+
+  file->stalled = true;
+  IoContext io;
+  io.setDeadline(IoContext::Clock::now() + std::chrono::milliseconds(50));
+  {
+    IoScope scope(&io);
+    EXPECT_THROW(read(), DeadlineExceededError);
+  }
+  file->stalled = false;
+  EXPECT_EQ((size_t)kVectorBytes, read());
 }

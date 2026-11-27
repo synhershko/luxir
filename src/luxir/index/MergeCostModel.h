@@ -18,6 +18,9 @@ namespace luxir {
 // held output streams.  The stream budget caps the sum of in-flight stream
 // counts per merge; since concurrently held streams cannot share a file, this
 // bounds the merged segment's file count and is the effective parallelism dial.
+// A large vector column adds one file past that bound: its stream counts and is
+// charged like any other, but the file it spills to is never reused
+// (PostingsWriter::getColumnOutputStream).
 struct MergeCostModel {
   static constexpr int64_t LIGHT_BYTES = 1024 * 1024;
   static constexpr int32_t STREAM_BUDGET_FLOOR = 32;
