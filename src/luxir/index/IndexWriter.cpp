@@ -3558,7 +3558,8 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
       // resource's output format and the index sort's document order.
       SegmentMerger merger(sourceCores, liveDocsPtrs, pwriter, *indexRamBudget,
                            termPartitionMinBytes, termPartitionMinRangeBytes,
-                           termPartitionMaxRanges, *mergeSchema, storedDictionaries);
+                           termPartitionMaxRanges, *mergeSchema, storedDictionaries,
+                           ordMapSpillMinBytes);
       if (!mergeSchema->source.enabled) {
         // The store is off, so this merge drops the inputs' sources: the
         // stored-field values they hold move into stored fields first.
