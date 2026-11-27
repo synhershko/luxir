@@ -153,16 +153,26 @@ public:
   /// request's storage deadline (IoContext::waitDeadline) with
   /// DeadlineExceededError, or when the request is cancelled with
   /// RequestCancelledError. The batch is issued at construction and counted
-  /// in the request's IoCounters; wait() counts one round. A batch left in
-  /// flight, because its wait ended early or nobody waited, keeps its holds
-  /// and the reader's owner alive until it completes, so the reader and this
-  /// object may go away first. Without a request the wait ends with the batch.
+  /// in the request's IoCounters; wait() counts one round. A batch nobody
+  /// waited for (a scan's look-ahead it ended before) is waited for on
+  /// destruction, within the same deadline, as AcquireJoin would. A batch
+  /// still in flight after a wait ended early keeps its holds and the
+  /// reader's owner alive until it completes, so the reader and this object
+  /// may go away first. Without a request the wait ends with the batch.
   class Pending {
     std::shared_ptr<AcquireRound> round;
     std::shared_ptr<std::vector<HeldRange>> holds;
 
   public:
     Pending() = default;
+    Pending(Pending&&) noexcept = default;
+    Pending& operator=(Pending&&) = delete;
+    ~Pending() {
+      if (!round) return;
+      try {
+        (void)round->wait();
+      } catch (...) {}
+    }
     Pending(const VectorReader& reader, std::span<const ByteRange> ranges) {
       const IoContext* io = IoContext::current();
       round = io ? AcquireRound::create(io->waitDeadline(), io->stop) : AcquireRound::create();

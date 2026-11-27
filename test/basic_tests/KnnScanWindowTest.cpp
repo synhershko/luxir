@@ -50,6 +50,12 @@ public:
   std::atomic<bool> stalled = false;
 
   explicit LoggedLazyFile(std::shared_ptr<InputFile> inner) : inner(std::move(inner)) {}
+  // The last owner may let go inside a batch's completion, on its worker.
+  ~LoggedLazyFile() override {
+    for (auto& worker : workers) {
+      if (worker.get_id() == std::this_thread::get_id()) worker.detach();
+    }
+  }
 
   size_t size() override { return inner->size(); }
   HeldRange acquire(ByteRange range) override {
