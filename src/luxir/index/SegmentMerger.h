@@ -963,6 +963,11 @@ private:
     return total;
   }
 
+public:
+  static bool isStoredField(const DecodedFieldRecord& info) {
+    return FieldType::storage(info.type) == FieldType::Storage::BIN && (info.flags & FieldType::STORED) != 0;
+  }
+
   static bool hasOneDimensionalPoints(FieldType::Type type, int32_t flags) {
     return FieldType::isNumericColumn(type) && (flags & FieldType::INDEX_RANGE) != 0;
   }
@@ -993,16 +998,22 @@ private:
     return false;
   }
 
-  static void batchTypeAndFlags(std::span<const MergeFieldInfo> fields, FieldType::Type& type, int32_t& allFlags) {
+  static const DecodedFieldRecord& infoOf(const MergeFieldInfo& field) { return *field.record; }
+  static const DecodedFieldRecord& infoOf(const FieldRecordPtr& record) { return *record; }
+  static const DecodedFieldRecord& infoOf(const DecodedFieldRecord* record) { return *record; }
+
+  template <class Infos>
+  static void batchTypeAndFlags(const Infos& fields, FieldType::Type& type, int32_t& allFlags) {
     type = FieldType::Type::NONE;
     allFlags = 0;
     bool allIndexed = true;
-    for (const auto& field : fields) {
+    for (const auto& entry : fields) {
+      const DecodedFieldRecord& info = infoOf(entry);
       if (type == FieldType::Type::NONE) {
-        type = field.record->type;
+        type = info.type;
       }
-      allFlags |= field.record->flags;
-      if (field.record->numValues != 0 && !(field.record->flags & FieldType::INDEX_DOCS)) allIndexed = false;
+      allFlags |= info.flags;
+      if (info.numValues != 0 && !(info.flags & FieldType::INDEX_DOCS)) allIndexed = false;
     }
     // Numeric postings are an optional complete acceleration of the column.
     // A mode change can leave inputs without postings; their values must not
@@ -1040,7 +1051,27 @@ private:
           + StoredChunkCompressor::contextBytes(format, maxChunkBytes)
           + (reorder ? MergeCostModel::reorderStoredBytes(root.maxDoc, reorderStoredRamBytes) : 0);
     }
+    return estimateFieldCost(fields, {space.maxDoc, ordMapSpillMinBytes, space.ordinal == SpaceOrdinal::ROOT,
+                                      postingsWriter.idFilterOptions, reorder, reorderPositionsWindowBytes});
+  }
 
+  // Merge-wide inputs to a field's cost, beside its sources' infos.
+  struct FieldCostContext {
+    int64_t mergedMaxDoc;
+    int64_t ordMapSpillMinBytes = MergeCostModel::ORD_MAP_SPILL_MIN_BYTES;
+    bool rootSpace = false;
+    IdFilter::Options idFilter;
+    // The merge writes its documents in index sort order (root space only):
+    // each field adds its reorder scratch (see reorderTermBytes).
+    bool reorder = false;
+    int64_t reorderPositionsWindowBytes = MergeCostModel::REORDER_POSITIONS_WINDOW_BYTES;
+  };
+
+  // RAM a non-stored field's merge holds at its peak, from its sources' infos
+  // (MergeFieldInfo or FieldRecordPtr). Merge selection prices candidates with
+  // it before a merger exists.
+  template <class Infos>
+  static int64_t estimateFieldCost(const Infos& fields, const FieldCostContext& context) {
     FieldType::Type type;
     int32_t allFlags;
     batchTypeAndFlags(fields, type, allFlags);
@@ -1054,27 +1085,28 @@ private:
     bool ordColumn = true;
     bool replay = false;
     int64_t maxSynthesizedRun = 0;
-    for (const auto& field : fields) {
-      sourceTerms += field.record->indexedTotals().numTerms;
-      ordColumn = ordColumn && mergesOrdColumn(*field.record);
-      replay = replay || replaysOrdColumn(*field.record);
-      docsWithField += field.record->docsWithField;
-      auto values = field.record->numValues;
+    for (const auto& entry : fields) {
+      const DecodedFieldRecord& info = infoOf(entry);
+      sourceTerms += info.indexedTotals().numTerms;
+      ordColumn = ordColumn && mergesOrdColumn(info);
+      replay = replay || replaysOrdColumn(info);
+      docsWithField += info.docsWithField;
+      auto values = info.numValues;
       numValues += values;
-      totalTermFreq += field.record->indexedTotals().sumTotalTermFreq;
-      if (!field.record->points()) {
+      totalTermFreq += info.indexedTotals().sumTotalTermFreq;
+      if (!info.points()) {
         synthesizedPointValues += values;
         maxSynthesizedRun = std::max(maxSynthesizedRun, values);
       }
     }
     // A reorder pools every point to re-sort it, draining one source run at
     // a time (a synthesized run is held while it drains).
-    if (reorder) synthesizedPointValues = numValues + maxSynthesizedRun;
+    if (context.reorder) synthesizedPointValues = numValues + maxSynthesizedRun;
     // Reorder scratch: buffered postings of the largest term (indexed fields),
     // a norm per merged doc (text) or a value rank per merged doc (columns).
-    int64_t maxDoc = root.maxDoc;
+    int64_t maxDoc = context.mergedMaxDoc;  // a reorder has only the root space
     int64_t reorderBytes = 0;
-    if (reorder) {
+    if (context.reorder) {
       if (allFlags & FieldType::INDEX_DOCS) {
         // The largest term's docs, bounded by the docs with the field. A
         // unique id has at most one doc per source (older copies are
@@ -1082,7 +1114,7 @@ private:
         int64_t termDocs = std::min(docsWithField, maxDoc);
         if (type == FieldType::Type::ID) termDocs = std::min(termDocs, (int64_t)fields.size());
         reorderBytes += MergeCostModel::reorderTermBytes(termDocs, totalTermFreq,
-            FieldType::hasPositions(allFlags), reorderPositionsWindowBytes);
+            FieldType::hasPositions(allFlags), context.reorderPositionsWindowBytes);
       }
       // A norm per merged doc (text) or a source value rank per merged doc
       // (columns). An indexed field without a column uses no ranks; its
@@ -1100,8 +1132,8 @@ private:
           ? MergeCostModel::geoPointsBytes(numValues)
           : hasRangePoints(type, allFlags)
             ? MergeCostModel::rangePointsBytes(numValues) : 0;
-    if (type == FieldType::ID && space.ordinal == SpaceOrdinal::ROOT) {
-      rebuiltBytes += (int64_t)IdFilter::buildBytes(postingsWriter.idFilterOptions, (uint64_t)space.maxDoc);
+    if (type == FieldType::ID && context.rootSpace) {
+      rebuiltBytes += (int64_t)IdFilter::buildBytes(context.idFilter, (uint64_t)context.mergedMaxDoc);
     }
     int64_t termIndexBytes = (allFlags & FieldType::INDEX_DOCS) != 0
         ? MergeCostModel::termIndexBytes(sourceTerms, Postings::TERMS_BLOCK_SIZE) : 0;
@@ -1112,9 +1144,9 @@ private:
       // only per-source term ord maps.
       if (replay) {
         int64_t mapBytes = 0;
-        for (const auto& field : fields) mapBytes += (field.record->indexedTotals().numTerms + 1) * sizeof(uint32_t);
+        for (const auto& entry : fields) mapBytes += (infoOf(entry).indexedTotals().numTerms + 1) * (int64_t)sizeof(uint32_t);
         // Spilled maps are mapped page cache; the heap keeps a write buffer each.
-        if (mapBytes >= ordMapSpillMinBytes) {
+        if (mapBytes >= context.ordMapSpillMinBytes) {
           mapBytes = (int64_t)fields.size() * (int64_t)ScratchFile::DEFAULT_BUFFER_BYTES;
         }
         // Mapped source runs stream directly; only maps and codec plans grow.
@@ -1126,7 +1158,7 @@ private:
       // Single-valued columns hold the term-order -> doc-order transposition
       // in RAM until the postings pass finishes: OrdCollector's
       // ords[mergedMaxDoc] (int32).
-      return (int64_t)space.maxDoc * 4
+      return context.mergedMaxDoc * 4
           + MergeCostModel::LIGHT_BYTES + rebuiltBytes + reorderBytes + termIndexBytes;
     }
     if (storage == FieldType::Storage::TEXT && (allFlags & FieldType::INDEX_DOCS) != 0) {
@@ -1137,6 +1169,8 @@ private:
     // Int/str/vector columns and stored fields stream through fixed block buffers.
     return MergeCostModel::LIGHT_BYTES + rebuiltBytes + reorderBytes + termIndexBytes;
   }
+
+private:
 
   // In postings and values processed. A merged term is a heap step over the
   // sources plus per-term encoding, worth many postings.
