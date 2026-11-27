@@ -423,7 +423,7 @@ static std::vector<std::string> mergedOrder(bool indexSort) {
   config.store.backend = "ram";
   LuxirNode node(config);
   CollectionHelper helper(node);
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(100);
+  helper.getIndexWriter()->setMergeFactor(100);
   if (indexSort) {
     SchemaBuilder b;
     b.indexSort("ts_i");

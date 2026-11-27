@@ -29,7 +29,7 @@ protected:
 
   // Skewed segments with deletes in some of them.
   void indexData(CollectionHelper& helper) {
-    helper.getIndexWriter()->mergePolicy->setMergeFactor(100);
+    helper.getIndexWriter()->setMergeFactor(100);
     int id = 0;
     for (int segment = 0; segment < SEGMENTS; segment++) {
       std::vector<Doc> docs;

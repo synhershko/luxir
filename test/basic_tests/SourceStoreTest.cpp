@@ -197,7 +197,7 @@ TEST_F(SourceStoreTest, mergeReferencesFilesWorthKeeping) {
 TEST_F(SourceStoreTest, maxFilesBoundsTheFilesASegmentReferences) {
   CollectionHelper helper;
   auto iw = helper.getIndexWriter();
-  iw->mergePolicy->setMergeFactor(100);
+  iw->setMergeFactor(100);
   enableSource(helper, [](Resource& r) { r.min_file_bytes = 0; r.max_files = 2; });
   for (int i = 0; i < 5; i++) {
     ASSERT_TRUE(helper.index(flatdoc("id", std::to_string(i)), UpdateMessage::COMMIT).success);

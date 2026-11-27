@@ -96,7 +96,7 @@ protected:
                                                       const std::string& extra = "") {
     auto helper = std::make_unique<CollectionHelper>(name);
     helper->clear();
-    helper->getIndexWriter()->mergePolicy->setMergeFactor(1000);
+    helper->getIndexWriter()->setMergeFactor(1000);
     setSchema(*helper, "{" + std::string(FIELDS) + (indexSort.empty() ? "" : "," + indexSort) + extra + "}");
     return helper;
   }
@@ -769,7 +769,7 @@ TEST_F(IndexSortTest, rangeFieldsFollowTheReorder) {
 TEST_F(IndexSortTest, mergeWithChildSpacesConcatenates) {
   CollectionHelper helper;
   helper.clear();
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(1000);
+  helper.getIndexWriter()->setMergeFactor(1000);
   nested_test::setSchema(helper.collection());
   setSchema(helper, R"j({"index_sort":{"field":"rank_i"}})j");
   std::vector<std::string> skipped;
