@@ -375,9 +375,9 @@ public:
     conjunction->validateLogical(context, multiplier);
   }
 
-  // Matches and scores come from the conjunction, so visitors see its terms.
-  void visitImpl(QueryVisitor& visitor, Context& context, float boost) const override {
-    conjunction->visit(visitor, context, boost);
+  // Visitors see the phrase; its default reports the conjunction's terms.
+  void visitImpl(QueryVisitor& visitor, Context&, float boost) const override {
+    visitor.phrase(field, terms, positions, slop, boost);
   }
 
   FilterKeyScope appendFilterKey(FilterKeyBuilder& out,
