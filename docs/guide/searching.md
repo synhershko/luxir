@@ -835,8 +835,13 @@ to its following value. The function spellings remain available:
   one or zero for a present or missing scalar). `count` also takes STRING, ID
   and GEO_POINT fields; for STRING and ID, indexed or column-only, it counts a
   document's stored values without reading them. It is the only function that
-  takes a STRING or ID field inside an expression. `sum(count(tags_ss))`
-  counts every value in a bucket, like Elasticsearch `value_count`. Integers
+  takes a STRING or ID field inside an expression. The aggregate
+  `value_count(tags_ss)` counts the values in a bucket like Elasticsearch
+  `value_count`, without evaluating `count` per document; unlike `count`, it
+  counts a value repeated in one document's STRING, ID or IP array once (see
+  [expression metrics](faceting.md#expression-metrics)). `sum(count(tags_ss))`
+  over a bare field counts every stored value, repeats included, on the same
+  native value-count path. Integers
   add exactly. A `sum` that overflows makes that document's value missing,
   and a floating `avg` that overflows double is an evaluation error; `sum`
   rejects DATE arrays. A composed array-valued root must use an explicit
@@ -1237,7 +1242,7 @@ and list counts:
   "details": [
     "reason=lowest modeled configuration; eligible_vectors=20000; exact_cost=...; ivf_scan_cost_at_predicted_coverage=...; ivf_linear=...; ivf_fixed=...",
     "predicted_coverage=0.238; predicted_total=...; predicted_ivf_rounds=1; predicted_terminal_dims=...; predicted_terminal_reads=...; rounds=1; coverage=0.241; entries=4830; selector_passes=1; terminal_reads=212",
-    "reference_nlist=141; initial_nprobe=33.6",
+    "reference_nlist=141; initial_nprobe=33.6; effort=fraction; target_examined=4760; eligible_examined=4830",
     "segment_nlist=141; lists_probed=34"
   ]
 }
@@ -1252,6 +1257,11 @@ executed IVF, including one that later completes exactly. `initial_nprobe`
 is the round-one budget in units of the reference index (`reference_nlist`),
 before whole-list allocation, widening, and completion. `ivf.min_scan_fraction`
 can raise a pinned `ivf.nprobe`; budgets are also capped at `reference_nlist`.
+`effort` names the rule that sized the query: `nprobe` (pinned),
+`fraction` (default, reference index of up to 4096 lists) or `examined`
+(default above that). `target_examined` is the filter-passing vector count
+default effort must examine (0 when pinned) and `eligible_examined` is what
+newly scanned lists yielded.
 
 Every piece that executed IVF reports `segment_nlist` and `lists_probed`, the
 number of distinct lists scanned in that segment. Rescans do not increase
