@@ -23,12 +23,18 @@ void ReaderManager::throwClosed() {
 
 std::shared_ptr<IndexReader> ReaderManager::prepare(const CommitSnapshot& snapshot, Directory& source) {
   MetricWork metric(*metrics, MetricStage::READER_REFRESH);
+  auto started = std::chrono::steady_clock::now();
   checkOpen();
   // No lock: searches and a search-side reopen proceed while this opens. The
   // previous reader only lends its segments; publish() swaps under the lock.
   auto previous = indexReader.load(std::memory_order_acquire);
   Signal::emit("indexReaderPreparing", this);
-  return std::make_shared<IndexReader>(source, snapshot, previous.get(), filterCache);
+  auto prepared = std::make_shared<IndexReader>(source, snapshot, previous.get(), filterCache);
+  if (auto nanos = nanosSince(started); logs::slow(logs::settings().slowIndexMs, nanos)) {
+    LOG_INFO("slow reader prepare: collection='{}' took={:.0f}ms segments={}", logName, logs::millis(nanos),
+             prepared->segments().size());
+  }
+  return prepared;
 }
 
 void ReaderManager::publishReader(std::shared_ptr<IndexReader> reader) {
@@ -157,6 +163,7 @@ std::shared_ptr<IndexReader> ReaderManager::getReader(uint64_t freshness_us,
   });
 
   MetricWork metric(*metrics, MetricStage::READER_REFRESH);
+  auto started = std::chrono::steady_clock::now();
   // The open runs outside indexReaderMutex, so searches the published reader
   // satisfies and publish() of a prepared reader proceed meanwhile. The open
   // is shared by every waiter, so no one request's deadline applies to its
@@ -186,6 +193,11 @@ std::shared_ptr<IndexReader> ReaderManager::getReader(uint64_t freshness_us,
   auto current = indexReader.load(std::memory_order_relaxed);
   if (current && current != reader) return current;
   publishReader(opened);
+  // Searches that need the new reader wait on this reopen, up to their deadlines.
+  if (auto nanos = nanosSince(started); logs::slow(logs::settings().slowIndexMs, nanos)) {
+    LOG_INFO("slow reader refresh: collection='{}' took={:.0f}ms segments={} (searches needing it waited)",
+             logName, logs::millis(nanos), opened->segments().size());
+  }
   return opened;
 }
 
