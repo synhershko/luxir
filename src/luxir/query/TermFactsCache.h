@@ -80,6 +80,12 @@ struct CachedFieldInfo {
   uint8_t requested = 0;
 
   explicit CachedFieldInfo(MemPool& pool, size_t initialMapSize=4) : termInfos(initialMapSize, pool.getAllocator()) {}
+
+  // Text segments written without length norms (norms: false or index_options: docs)
+  // score with Similarity::getNormFreeScorer.
+  static bool normFree(const DecodedFieldRecord& info) {
+    return info.type == FieldType::TEXT && info.norms() == nullptr;
+  }
 };
 
 // Exact-term facts for one reader view. Weights read the captured postings
