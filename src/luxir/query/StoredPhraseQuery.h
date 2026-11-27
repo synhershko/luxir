@@ -15,6 +15,7 @@
 #include "Query.h"
 #include "QueryPrep.h"
 #include "luxir/analysis/Analyzer.h"
+#include "luxir/reader/SourceReader.h"
 #include "luxir/reader/StoredFieldsReader.h"
 #include "luxir/schema/FieldType.h"
 
@@ -51,6 +52,13 @@ public:
     const StoredPhraseQuery& query;
     std::unique_ptr<StoredFieldsReader> reader;
     int32_t fid;
+    // The segment's document sources when the field is source-backed (the
+    // collection's "_source_" store): a doc whose stored fields lack the
+    // value holds it in its source record.
+    const SourceReader* source = nullptr;
+    SourceReader::Cursor sourceCursor;
+    source::Record sourceRecord;
+    SourceReader::Fields sourceFields;
     std::unique_ptr<TokenChain> chain;
     std::vector<std::string_view> distinct;           // distinct phrase terms
     std::vector<std::vector<int32_t>> slotsByTerm;    // slots per distinct term, by position
@@ -103,8 +111,9 @@ public:
   public:
     static inline std::atomic<int64_t> matchCallsForTests = 0;
 
-    Verifier(const StoredPhraseQuery& query, std::unique_ptr<StoredFieldsReader> reader, int32_t fid)
-      : query(query), reader(std::move(reader)), fid(fid),
+    Verifier(const StoredPhraseQuery& query, std::unique_ptr<StoredFieldsReader> reader, int32_t fid,
+             const SourceReader* source)
+      : query(query), reader(std::move(reader)), fid(fid), source(source),
         chain(query.fieldType->createAnalyzer(query.field)) {
       for (size_t i = 0; i < query.terms.size(); i++) {
         auto it = std::find(distinct.begin(), distinct.end(), query.terms[i]);
@@ -131,7 +140,8 @@ public:
       auto reader = std::make_unique<StoredFieldsReader>(segment.postingsReader(), *resource);
       int32_t fid = reader->fieldId(query.storedField);
       if (fid < 0) return nullptr;
-      return luxir::arenaCreate<Verifier>(arena, query, std::move(reader), fid);
+      const SourceReader* source = reader->sourceBacked(fid) ? segment.source() : nullptr;
+      return luxir::arenaCreate<Verifier>(arena, query, std::move(reader), fid, source);
     }
 
     bool matches(int32_t doc) {
@@ -139,9 +149,18 @@ public:
       for (auto& docPositions : termPositions) docPositions.clear();
       int64_t pos = -1;
       bool first = true;
+      bool stored = false;
       reader->readFieldById(doc, fid, [&](std::span<const std::string_view> values) {
+        stored = true;
         analyze(values, pos, first);
       });
+      if (!stored && source != nullptr
+          && source->fetch(doc, sourceCursor, sourceRecord) == SourceReader::Status::OK
+          && sourceFields.parse(sourceRecord)) {
+        sourceFields.values(query.storedField, [&](std::span<const std::string_view> values) {
+          analyze(values, pos, first);
+        });
+      }
       starts.clear();
       for (size_t t = 0; t < distinct.size(); t++) {
         if (termPositions[t].empty()) return false;

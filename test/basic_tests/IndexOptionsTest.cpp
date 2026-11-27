@@ -150,6 +150,27 @@ TEST_F(IndexOptionsTest, positionlessPhrasesVerifyAgainstStoredSource) {
   EXPECT_EQ("b", std::get<std::string>(*find(req->getDocs()[0], "id")));
 }
 
+// With the "_source_" store on, a stored text value is read back from the
+// document's source rather than a second stored copy.
+TEST_F(IndexOptionsTest, positionlessPhrasesVerifyAgainstDocumentSource) {
+  put(R"({"stored_resources":{"_source_":{}},
+          "fields":{"msg":{"type":"text","index_options":"docs","norms":false,"multi":true}}})");
+  ASSERT_TRUE(helper.indexAll({flatdoc("id", "a", "msg", "disk full on host"),
+                               flatdoc("id", "b", "msg", "full disk on host"),
+                               flatdoc("id", "c", "msg", vecs("the disk", "full now"))},
+                              UpdateMessage::COMMIT).success);
+  auto ids = [&](std::string_view expr) {
+    std::set<std::string> result;
+    for (auto& [id, score] : scores(expr)) result.insert(id);
+    return result;
+  };
+  using Ids = std::set<std::string>;
+  EXPECT_EQ(Ids({"a"}), ids("msg:\"disk full\""));
+  EXPECT_EQ(Ids({"b"}), ids("msg:\"full disk\""));
+  EXPECT_EQ(Ids({"a", "b"}), ids("msg:\"disk full\"~99"));
+  EXPECT_EQ(Ids({"a", "b", "c"}), ids("msg:\"disk full\"~100"));
+}
+
 TEST_F(IndexOptionsTest, positionlessPhraseWithoutStoredSourceFails) {
   put(R"({"fields":{"msg":{"type":"text","index_options":"docs","norms":false,"stored":false}}})");
   ASSERT_TRUE(helper.index(flatdoc("id", "a", "msg", "disk full"), UpdateMessage::COMMIT).success);
