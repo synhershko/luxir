@@ -36,7 +36,7 @@ struct ValueCountFixture {
     auto& node = helper.getNode();
     node.deleteCollection(collectionName);
     helper = CollectionHelper(node, collectionName);
-    helper.getIndexWriter()->mergePolicy->setMergeFactor(1000);
+    helper.getIndexWriter()->setMergeFactor(1000);
     SchemaBuilder schema;
     using Class = api::FieldDef::FieldClass;
     for (auto [name, type] : {std::pair{"tags", Class::STRING}, {"ips", Class::IP}, {"nums", Class::INT}}) {

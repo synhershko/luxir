@@ -719,7 +719,7 @@ TEST_F(AggregateExprTest, countReadsStoredValuesOfEveryColumnKind) {
 // domain, bucket domains, column replay, inline and the fused column batch.
 TEST_F(AggregateExprTest, valueCountMatchesElasticsearchOnEveryRoute) {
   CollectionHelper helper;
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(100);
+  helper.getIndexWriter()->setMergeFactor(100);
   SchemaBuilder schema;
   using Class = api::FieldDef::FieldClass;
   using Multi = api::FieldDef::MultiMode;
@@ -896,7 +896,7 @@ TEST_F(AggregateExprTest, sumOfCountsCountsEveryValueAsANativeValueCount) {
   EXPECT_FALSE(program->producers[2].countsColumnValues());
 
   CollectionHelper helper;
-  helper.getIndexWriter()->mergePolicy->setMergeFactor(100);
+  helper.getIndexWriter()->setMergeFactor(100);
   SchemaBuilder schema;
   using Class = api::FieldDef::FieldClass;
   for (auto [name, type, indexed] : {std::tuple{"arr_s", Class::STRING, true}, {"arr_ip", Class::IP, true},
