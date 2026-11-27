@@ -186,6 +186,33 @@ struct MergeCostModel {
   static int64_t reorderStoredBytes(int64_t mergedDocs, int64_t ramBytes = REORDER_STORED_RAM_BYTES) {
     return std::max(ramBytes, REORDER_STORED_WRITE_BUFFER_BYTES) + mergedDocs * 8;
   }
+  // A merge that drops its inputs' _source_ writes their source-backed stored
+  // values out of them: an open source cursor holds a decoded block, the
+  // compressed read and a decompression context. The concatenating stored
+  // merge reads one input at a time; the reordered one keeps a cursor per
+  // input.
+  static constexpr int64_t SOURCE_CURSOR_CONTEXT_BYTES = 256LL << 10;
+  static int64_t sourceCursorBytes(int64_t blockBytes) {
+    return 2 * blockBytes + SOURCE_CURSOR_CONTEXT_BYTES;
+  }
+  // Under a reorder the source layout (mergeSources) can cut every input run
+  // down to single docs: a 16-byte piece and a 16-byte merged map run
+  // (SourceRun) per merged doc, each in a vector that may hold up to twice
+  // its size while it grows.
+  static constexpr int64_t SOURCE_RUN_BYTES = 16;
+  static int64_t reorderedSourceMapBytes(int64_t mergedDocs) {
+    return mergedDocs * 2 * 2 * SOURCE_RUN_BYTES;
+  }
+  // A reordered merge's peak given its most expensive field: newToOld (8
+  // bytes per merged doc) stays for the whole merge beside each field's
+  // scratch, the reordered stored fields and the source layout, and the
+  // plan (indexSortPlanBytes) peaks before any of them.
+  static int64_t reorderWorkingSetBytes(int64_t maxFieldBytes, int64_t mergedDocs, bool sources,
+                                        int64_t storedRamBytes = REORDER_STORED_RAM_BYTES) {
+    int64_t perField = std::max(maxFieldBytes, reorderStoredBytes(mergedDocs, storedRamBytes));
+    if (sources) perField = std::max(perField, reorderedSourceMapBytes(mergedDocs));
+    return std::max(perField + mergedDocs * 8, indexSortPlanBytes(mergedDocs));
+  }
 
   // Upper bound from the source term counts (the merged dictionary is at
   // most their sum).

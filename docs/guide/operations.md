@@ -893,8 +893,10 @@ the node unlimited. The resolved values are logged at startup.
 - `indexing.max-merge-working-set-mb` (default `0`, meaning `indexing.max-ram-mb`)
   bounds the estimated working set of a background merge's most expensive
   field (ord column uninversion, term ord maps, geo and range point
-  rebuilds); sources that would push it past the limit wait for a later
-  merge. A force merge over the limit still runs, with a warning. The size of
+  rebuilds); in a collection with an `index_sort` it also counts the
+  reorder's per-document scratch (the new document order, reordered stored
+  fields and source runs). Sources that would push it past the limit wait for
+  a later merge. A force merge over the limit still runs, with a warning. The size of
   the segments merges build is set per collection, in the schema's
   `merge_policy` (see [Merge policy](schema.md#merge-policy)).
 

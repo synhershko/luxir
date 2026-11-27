@@ -3476,7 +3476,13 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
       bool capped = !clientOrigin;
       int64_t workingSetLimit = maxMergeWorkingSetBytes > 0 ? maxMergeWorkingSetBytes
           : indexRamBudget != nullptr ? indexRamBudget->totalBytes() : 0;
-      int64_t workingSet = 0;
+      int64_t workingSet = 0;      // the most expensive field's
+      int64_t mergeWorkingSet = 0;  // with a reorder's merge-wide scratch
+      // A merge reorders by the index sort unless a source has child row
+      // spaces (SegmentMerger::reorderable); price it as reordering, since
+      // selection cannot tell whether the order will equal concatenation.
+      bool indexSorted = !schema->indexSortField.empty();
+      bool childSpaces = false;
       uint64_t mergedBytes = 0;
       int64_t mergedDocs = 0;
       boost::unordered_flat_map<std::string, int64_t> ordTermSums;
@@ -3564,6 +3570,9 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
                       seg->name());
           continue;
         }
+        bool candidateChildSpaces = childSpaces || postingsReaderCore->spaces().size() > 1;
+        bool reorder = indexSorted && !candidateChildSpaces;
+        int64_t candidateDocs = mergedDocs + seg->liveDocs;
         int64_t candidateWorkingSet = workingSet;
         for (auto& [key, info] : candidateInfos) {
           std::string_view path(key.data(), key.find('\0'));
@@ -3574,15 +3583,23 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
           for (const auto& source : sourceInfos[key]) infos.push_back(source.get());
           infos.push_back(info.get());
           candidateWorkingSet = std::max(candidateWorkingSet, SegmentMerger::estimateFieldCost(
-              infos, SegmentMerger::FieldCostContext{spaceDocs, ordMapSpillMinBytes, path.empty(), idFilterOptions}));
+              infos, SegmentMerger::FieldCostContext{spaceDocs, ordMapSpillMinBytes, path.empty(), idFilterOptions,
+                                                     reorder && path.empty(),
+                                                     SegmentMerger::reorderPositionsWindowBytes}));
         }
-        if (capped && workingSetLimit > 0 && !admitted.empty() && candidateWorkingSet > workingSetLimit) {
+        int64_t candidateMergeWorkingSet = reorder
+            ? MergeCostModel::reorderWorkingSetBytes(candidateWorkingSet, candidateDocs, schema->source.enabled,
+                                                     SegmentMerger::reorderStoredRamBytes)
+            : candidateWorkingSet;
+        if (capped && workingSetLimit > 0 && !admitted.empty() && candidateMergeWorkingSet > workingSetLimit) {
           INDEX_DEBUG("mergeSegmentsBody: skipping segment {} because the merge working set would reach {} bytes, over {}",
-                      seg->name(), candidateWorkingSet, workingSetLimit);
+                      seg->name(), candidateMergeWorkingSet, workingSetLimit);
           continue;
         }
         for (auto& [key, info] : candidateInfos) sourceInfos[key].push_back(std::move(info));
         workingSet = candidateWorkingSet;
+        mergeWorkingSet = candidateMergeWorkingSet;
+        childSpaces = candidateChildSpaces;
         for (const auto& [field, terms] : additions) ordTermSums[field] += terms;
         for (const auto& [field, vectors] : vectorAdditions) vectorSums[field] += vectors;
         for (const auto& [path, rows] : nextRows) pathRows[path] = rows;
@@ -3597,9 +3614,9 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
                    msg.maxSegments, mergedDocs, mergedBytes, collectionLimits.maxMergedSegmentDocs,
                    collectionLimits.maxMergedSegmentBytes);
         }
-        if (workingSetLimit > 0 && workingSet > workingSetLimit) {
-          LOG_WARN("Force merge into {} segment(s) has an estimated per-field working set of {} bytes, over {}",
-                   msg.maxSegments, workingSet, workingSetLimit);
+        if (workingSetLimit > 0 && mergeWorkingSet > workingSetLimit) {
+          LOG_WARN("Force merge into {} segment(s) has an estimated working set of {} bytes, over {}",
+                   msg.maxSegments, mergeWorkingSet, workingSetLimit);
         }
       }
       if (msg.reclaim && !admitted.empty()) reclaimMerges++;
@@ -3767,7 +3784,15 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
         auto [remap, base] = merger.docMapping(i);
         sourceDocMaps[i] = {remap, base};
       }
-      mergeSourceFiles(segs, sourceDocMaps, *mergeSchema, *newSegInfo, relocatedSourceFile);
+      {
+        // A reordered merge can cut the inputs' source runs down to single
+        // docs, so the layout grows with the merged docs (newToOld is still
+        // charged by the merger).
+        auto sourceMapGuard = indexRamBudget->forceAcquire(
+            merger.reordered() && mergeSchema->source.enabled
+                ? MergeCostModel::reorderedSourceMapBytes(pwriter.getMaxDoc(SpaceOrdinal::ROOT)) : 0);
+        mergeSourceFiles(segs, sourceDocMaps, *mergeSchema, *newSegInfo, relocatedSourceFile);
+      }
 
       std::vector<uint64_t> coveredGens;
       coveredGens.reserve(segs.size());

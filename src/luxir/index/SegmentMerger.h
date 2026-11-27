@@ -1046,10 +1046,20 @@ public:
       // uncompressed chunk, and compression output.  LIGHT_BYTES covers fixed
       // stream/mono scratch, the small compress-bound overhead above 1x and a
       // ZSTD source's decompression context; a ZSTD output adds its
-      // compression context.
+      // compression context.  A merge that drops the inputs' sources reads
+      // source-backed values out of them: one source cursor at a time, or one
+      // per such input under a reorder.
+      int64_t sourceCursors = 0;
+      if (space.ordinal == SpaceOrdinal::ROOT && !droppedSources.empty()) {
+        for (const auto& field : fields) {
+          if (droppedSources[(size_t)field.seg->ord]) sourceCursors++;
+        }
+        if (!reorder) sourceCursors = std::min<int64_t>(sourceCursors, 1);
+      }
       return MergeCostModel::storedFieldsBytes(maxChunkBytes)
           + StoredChunkCompressor::contextBytes(format, maxChunkBytes)
-          + (reorder ? MergeCostModel::reorderStoredBytes(root.maxDoc, reorderStoredRamBytes) : 0);
+          + (reorder ? MergeCostModel::reorderStoredBytes(root.maxDoc, reorderStoredRamBytes) : 0)
+          + sourceCursors * MergeCostModel::sourceCursorBytes(schema.source.blockBytes);
     }
     return estimateFieldCost(fields, {space.maxDoc, ordMapSpillMinBytes, space.ordinal == SpaceOrdinal::ROOT,
                                       postingsWriter.idFilterOptions, reorder, reorderPositionsWindowBytes});

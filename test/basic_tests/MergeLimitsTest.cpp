@@ -250,3 +250,23 @@ TEST_F(MergeLimitsTest, naturalMergesRespectMaxMergeWorkingSet) {
   forceMergeToOne(helper);
   EXPECT_EQ(std::vector<int32_t>{8}, liveDocs(helper));
 }
+
+// An index-sorted collection's merges reorder, which the working-set gate
+// prices with the reorder's merge-wide scratch (reordered stored fields hold
+// at least REORDER_STORED_RAM_BYTES): a limit that admits the plain merge
+// keeps the sorted one apart.
+TEST_F(MergeLimitsTest, workingSetGatePricesIndexSortReorder) {
+  for (bool sorted : {false, true}) {
+    CollectionHelper helper(sorted ? "merge_limits_sorted" : "merge_limits_unsorted");
+    if (sorted) {
+      std::pmr::monotonic_buffer_resource arena;
+      api::SchemaDef def;
+      ASSERT_TRUE(api::read_json(def, std::string(R"({"index_sort":{"field":"n_i"}})"), arena));
+      helper.collection().updateSchema(def, api::SchemaRequest_::Mode::SET);
+    }
+    setMergePolicy(helper, R"({"params":{"merge_factor":2}})");
+    helper.getIndexWriter()->maxMergeWorkingSetBytes = MergeCostModel::REORDER_STORED_RAM_BYTES / 2;
+    addSegments(helper, "a", 2);
+    EXPECT_EQ(sorted ? std::vector<int32_t>{2, 2} : std::vector<int32_t>{4}, liveDocs(helper)) << sorted;
+  }
+}
