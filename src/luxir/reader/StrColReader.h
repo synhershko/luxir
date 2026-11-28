@@ -13,6 +13,7 @@
 #include "luxir/codec/Codec.h"
 #include "luxir/store/InputStream.h"
 #include "luxir/schema/FieldType.h"
+#include "luxir/util/IoContext.h"
 
 namespace luxir {
 
@@ -401,6 +402,11 @@ private:
       idx++;
     }
     if (ranges.empty()) return {};
+    // One batch and one wait, counted for the request as slice reads are.
+    uint64_t bytes = 0;
+    for (const auto& range : ranges) bytes += range.length;
+    countAcquire(bytes, ranges.size());
+    countAcquireRound();
     return valuesInput->acquireAll(ranges);
   }
 
