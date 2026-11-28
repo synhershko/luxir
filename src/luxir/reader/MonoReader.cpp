@@ -3,6 +3,7 @@
 
 #include "MonoReader.h"
 #include "SegmentCore.h"
+#include "luxir/util/IoContext.h"
 
 #include <cstring>
 #include <vector>
@@ -51,6 +52,16 @@ int64_t MonoReader::checkedValueAt(int64_t rank, SegmentReadContext context) con
   return valueAt(rank);
 }
 
+namespace {
+// One batch and one wait, counted for the request as slice reads are.
+void countBatch(std::span<const ByteRange> ranges) {
+  uint64_t bytes = 0;
+  for (const auto& range : ranges) bytes += range.length;
+  countAcquire(bytes, ranges.size());
+  countAcquireRound();
+}
+}  // namespace
+
 void MonoReader::readRanks(SegmentCore& core, field_parts::Slice slice, int64_t numValues, SegmentReadContext context,
                            std::span<const int64_t> ranks, std::span<int64_t> out) {
   assert(ranks.size() == out.size());
@@ -73,6 +84,7 @@ void MonoReader::readRanks(SegmentCore& core, field_parts::Slice slice, int64_t 
   }
   std::vector<NumBlockInfo> infos(blocks.size());
   {
+    countBatch(ranges);
     auto holds = file->acquireAll(ranges);
     for (size_t i = 0; i < blocks.size(); i++) memcpy(&infos[i], holds[i].getData(), sizeof(NumBlockInfo));
   }
@@ -95,7 +107,10 @@ void MonoReader::readRanks(SegmentCore& core, field_parts::Slice slice, int64_t 
     infos[i].offsetAndBits &= ~NumBlockInfo::OFFSET_MASK;
   }
   std::vector<HeldRange> holds;
-  if (!ranges.empty()) holds = file->acquireAll(ranges);
+  if (!ranges.empty()) {
+    countBatch(ranges);
+    holds = file->acquireAll(ranges);
+  }
   static constexpr char noPayload[sizeof(int64_t)] = {};
   size_t b = 0;
   for (size_t i = 0; i < ranks.size(); i++) {
