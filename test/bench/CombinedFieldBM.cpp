@@ -105,18 +105,21 @@ void buildIndex(CollectionHelper& helper, std::span<const int32_t> docsPerSeg) {
   helper.commit();
 }
 
-int64_t runQuery(std::string_view text, int fields, MatchOp op, int32_t topK) {
+// tie < 0 runs combined mode; tie >= 0 runs per_field mode (dis_max over
+// the per-field disjunctions) with that tie.
+int64_t runQuery(std::string_view text, int fields, MatchOp op, int32_t topK, float tie) {
   auto req = localReq(LuxirTest::luxirNode->getSearchEngine());
   req->collection(collectionName);
   auto& topDocs = req->topDocs("q");
   auto& mr = topDocs.mr();
+  Mode mode = tie < 0.0f ? Mode::COMBINED : Mode::PER_FIELD;
   if (fields == 2) {
-    topDocs.rawQuery() = qb::multiMatch(mr, text, {{"title_w", 2.0f}, {"body_w", {}}},
-                                        Mode::COMBINED, op);
+    topDocs.rawQuery() = qb::multiMatch(mr, text, {{"title_w", 2.0f}, {"body_w", {}}}, mode, op);
   } else {
     topDocs.rawQuery() = qb::multiMatch(mr, text, {{"title_w", 2.0f}, {"body_w", {}}, {"tag_w", 1.5f}},
-                                        Mode::COMBINED, op);
+                                        mode, op);
   }
+  if (tie >= 0.0f) std::get<api::MultiMatchQuery>(topDocs.rawQuery().kind).tie = tie;
   topDocs.limit(topK).fields({"id"}).getScores();
   req->execute(false);
   EXPECT_TRUE(req->ok()) << req->errorMsg();
@@ -136,7 +139,8 @@ int64_t runQuery(std::string_view text, int fields, MatchOp op, int32_t topK) {
 
 }  // namespace
 
-static void BM_CombinedField(benchmark::State& state, std::string_view text, int fields, MatchOp op) {
+static void BM_CombinedField(benchmark::State& state, std::string_view text, int fields, MatchOp op,
+                             float tie = -1.0f) {
   int64_t nDocs = luxir::unit_tests ? LuxirTest::scaleTestWork(2000) : benchDocs;
   std::vector<int32_t> docsPerSeg;
   CollectionHelper::calcSegSizes(nDocs, 10, shape, docsPerSeg);
@@ -144,9 +148,9 @@ static void BM_CombinedField(benchmark::State& state, std::string_view text, int
   bool reused = helper.indexMatchesShape(docsPerSeg);
   if (!reused) buildIndex(helper, docsPerSeg);
 
-  int64_t fp = runQuery(text, fields, op, 100);
+  int64_t fp = runQuery(text, fields, op, 100, tie);
   for (auto _ : state) {
-    int64_t ret = runQuery(text, fields, op, 100);
+    int64_t ret = runQuery(text, fields, op, 100, tie);
     benchmark::DoNotOptimize(ret);
     ASSERT_EQ(fp, ret);
   }
@@ -168,3 +172,9 @@ LUXIR_BENCHMARK_CAPTURE(BM_CombinedField, and_high_high,    "t20 t50", 2, AND);
 LUXIR_BENCHMARK_CAPTURE(BM_CombinedField, and_high_med,     "t50 t500", 2, AND);
 LUXIR_BENCHMARK_CAPTURE(BM_CombinedField, or_high_med_3f,   "t50 t500", 3, OR);
 LUXIR_BENCHMARK_CAPTURE(BM_CombinedField, term_high_3f,     "t50", 3, OR);
+// per_field mode: dis_max over the per-field disjunctions, tie 0 and tie > 0
+// (Elasticsearch best_fields with and without tie_breaker).
+LUXIR_BENCHMARK_CAPTURE(BM_CombinedField, pf_or_3t_tie0,    "t50 t500 t5000", 2, OR, 0.0f);
+LUXIR_BENCHMARK_CAPTURE(BM_CombinedField, pf_or_3t_tie03,   "t50 t500 t5000", 2, OR, 0.3f);
+LUXIR_BENCHMARK_CAPTURE(BM_CombinedField, pf_or_5t_tie0,    "t20 t50 t500 t2000 t5000", 2, OR, 0.0f);
+LUXIR_BENCHMARK_CAPTURE(BM_CombinedField, pf_or_5t_tie03,   "t20 t50 t500 t2000 t5000", 2, OR, 0.3f);
