@@ -373,6 +373,15 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
       this->pressureCheckBody();
     }, FLUSH_PRIORITY);
 
+  // Retries batches held by submitUpdate once budget capacity is released.
+  // Capacity callbacks only queue this node; its body takes admissionMutex.
+  admissionNode = std::make_unique<ContinueMultiFunc>(*updateGraph, 1,
+    [this](tbb::flow::continue_msg,
+           ContinueMultiFunc::output_ports_type& op) {
+      unused(op);
+      this->admitHeldUpdates();
+    }, FLUSH_PRIORITY);
+
   segmentReleaseNode = std::make_unique<ContinueMultiFunc>(*updateGraph, 1,
     [this](tbb::flow::continue_msg,
            ContinueMultiFunc::output_ports_type& op) {
@@ -462,6 +471,9 @@ IndexWriter::IndexWriter(CommitSnapshotRegistry& snapshots, std::shared_ptr<Sche
   pressureRegistration = indexRamBudget->registerPressureListener([this]() noexcept {
     requestPressureCheck();
   });
+  capacityRegistration = indexRamBudget->registerCapacityListener([this]() noexcept {
+    requestAdmission();
+  });
   openingCommit = lastSnapshot.load()->id;
 }
 
@@ -504,6 +516,10 @@ void IndexWriter::close() {
   // synchronizes with a callback already copied out of the budget; any task it
   // queued before reset is included in wait_for_all below.
   pressureRegistration.reset();
+  capacityRegistration.reset();
+  // Held batches enter the graph now (closed admits everything), where the
+  // closed writer completes them with an error.
+  admitHeldUpdates();
 
   Signal::emit("writerCloseDrain", this);
   // without this, in gcc release mode we can get a crash when the IndexWriter is destroyed, even when
@@ -1083,6 +1099,67 @@ Inverter& IndexWriter::obtainInverter(uint64_t updateVersion, std::shared_ptr<Sc
   return *inverter;
 }
 
+
+bool IndexWriter::admissionHeldFor(const UpdateMessage& msg) const {
+  return msg.addsDocuments() && !isClosed() && indexRamBudget->admissionHeld();
+}
+
+bool IndexWriter::submitUpdate(UpdateMessage* msg) {
+  const std::lock_guard<std::mutex> lock(admissionMutex);
+  if (heldUpdates.empty() && !admissionHeldFor(*msg)) return startUpdateNode->try_put(msg);
+  heldUpdates.push_back(msg);
+  heldUpdateCount.store(heldUpdates.size(), std::memory_order_seq_cst);
+  LOG_LIMITED(LOG_INFO, "indexing RAM budget full: holding update batches of '{}' until flushes drain "
+              "({} held); budget reserved {:.0f} of {:.0f}MiB, draining {:.0f}MiB", logName, heldUpdates.size(),
+              logs::mib((uint64_t)std::max<int64_t>(0, indexRamBudget->reservedBytes())),
+              logs::mib((uint64_t)std::max<int64_t>(0, indexRamBudget->totalBytes())),
+              logs::mib((uint64_t)std::max<int64_t>(0, indexRamBudget->drainingBytesCount())));
+  // A release between the check above and the count store may have skipped
+  // this writer (requestAdmission saw no held batch): look again.
+  if (!admissionHeldFor(*heldUpdates.front())) requestAdmission();
+  return true;
+}
+
+void IndexWriter::requestAdmission() noexcept {
+  if (heldUpdateCount.load(std::memory_order_seq_cst) == 0) return;
+  bool expected = false;
+  if (!admissionQueued.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) return;
+  try {
+    if (!admissionNode->try_put(tbb::flow::continue_msg{})) {
+      admissionQueued.store(false, std::memory_order_release);
+    }
+  } catch (...) {
+    admissionQueued.store(false, std::memory_order_release);
+  }
+}
+
+// Moves held batches into the graph, in order, until the head is a document
+// batch the budget still holds.
+void IndexWriter::admitHeldUpdates() {
+  // Clear at entry, as pressureCheckBody does: a release during this pass
+  // queues one more.
+  admissionQueued.store(false, std::memory_order_release);
+  std::vector<UpdateMessage*> rejected;
+  {
+    const std::lock_guard<std::mutex> lock(admissionMutex);
+    while (!heldUpdates.empty()) {
+      UpdateMessage* msg = heldUpdates.front();
+      if (admissionHeldFor(*msg)) break;
+      heldUpdates.pop_front();
+      bool accepted = false;
+      try {
+        accepted = startUpdateNode->try_put(msg);
+      } catch (...) {
+      }
+      if (!accepted) rejected.push_back(msg);
+    }
+    heldUpdateCount.store(heldUpdates.size(), std::memory_order_seq_cst);
+  }
+  for (auto* msg : rejected) {
+    msg->result.setException(std::runtime_error("update was not admitted"));
+    msg->done(*this);
+  }
+}
 
 void IndexWriter::requestPressureCheck() noexcept {
   bool expected = false;
