@@ -8,6 +8,7 @@
 
 #include "SearchEngine.h"
 #include "luxir/server/CommitWaits.h"
+#include "luxir/util/BackgroundGate.h"
 #include "ProtobufSearchParser.h"
 #include "luxir/search/ops/RootOp.h"
 #include "luxir/reader/SkipStats.h"
@@ -72,6 +73,7 @@ std::optional<FanoutPolicy> SearchEngine::fanoutPolicy(int32_t maxParallel) {
 void SearchEngine::submitBody(SearchRequest& req, bool mayDefer, FanoutScope* ownTg) {
   req.execution.begin(*node.metrics, metricActivity(MetricStage::SEARCH_EXECUTION));
   LoadScope load(LoadKind::REQUEST);
+  SearchActivity::Scope searching;  // narrows background work (BackgroundGate)
   std::optional<FanoutCreditScope> credit;
   if (req.tg) credit.emplace(req.execution.startNs());
   // Reads done for the request see its context, here and in every task it
@@ -278,6 +280,7 @@ bool SearchEngine::readAhead(SearchRequest& req, bool mayDefer, FanoutScope* own
           if (auto policy = fanoutPolicy(req.maxParallel)) req.tg = &tg.emplace(&node.getTaskArena(), *policy);
         }
         LoadScope load(LoadKind::REQUEST);
+        SearchActivity::Scope searching;
         // Credit starts now: the wait for the round is no inline work.
         std::optional<FanoutCreditScope> credit;
         if (req.tg) credit.emplace();
