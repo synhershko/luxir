@@ -212,6 +212,11 @@ struct BoundValueNode {
   int64_t valueStart = 0;
   int64_t valueEnd = 0;
   int32_t bulkLastDoc = -1;
+  // A one-argument sum/min/max/avg over a multi-valued numeric column that
+  // holds at most one value per document in this segment (no end value
+  // ranks): the column node, whose one value the reducer returns. UINT32_MAX
+  // otherwise.
+  uint32_t singleValueColumn = UINT32_MAX;
   bool cachedPresent = false;
   bool hasWindowBounds = false;
 };
@@ -221,10 +226,14 @@ struct BoundValueNode {
 struct FusedValueStep {
   enum class Kind : uint8_t {
     COLUMN, DEF_COLUMN, SCORE, UNARY, BINARY, GEO_DISTANCE, GEO_DECAY, DECAY,
+    SINGLE_VALUE,
   };
   Kind kind = Kind::SCORE;
   ValueOpcode opcode = ValueOpcode::NONE;
   bool integerInput = false;  // DECAY: the input column holds integers
+  // SINGLE_VALUE: a sum or avg of the one value, so a non-finite value is not
+  // a plain result and -0.0 reads as 0.0 + -0.0.
+  bool finiteSum = false;
   uint32_t node = 0;
   uint32_t a = 0;  // operand register, or the column node
   uint32_t b = 0;
@@ -238,7 +247,8 @@ class BoundValueProgram {
   MemPool* pool = nullptr;
   ValueBounds cachedScoreBounds;
   bool boundsCached = false;
-  // Numeric single-valued column nodes, whose per-leaf stats can narrow bounds.
+  // Numeric column nodes holding at most one value per document in this
+  // segment, whose per-leaf stats can narrow bounds.
   std::span<uint32_t> windowColumns;
   std::span<ValueBounds> windowScratch;
 
@@ -268,6 +278,13 @@ public:
   ValueResult evalNode(uint32_t node, int32_t docid, float score);
   // Test seam: make prepareFused refuse every program.
   static inline bool disableFusedForTests = false;
+  // Test seam: bind no reducer to a single-valued segment column
+  // (BoundValueNode::singleValueColumn).
+  static inline bool disableSingleValueColumnsForTests = false;
+  // A reducer node with singleValueColumn set: its value for `docid`, read
+  // from the column's one value with the reducer's exact arithmetic.
+  // `sequential` reads with the bulk decoder (ascending documents).
+  ValueResult evalSingleValue(uint32_t node, int32_t docid, float score, bool sequential);
   // Flattens a scalar numeric program into steps over double registers, with
   // the per-document dispatch and constant lookups gone. False when the
   // program has a node the steps do not cover. `sequential` selects the bulk

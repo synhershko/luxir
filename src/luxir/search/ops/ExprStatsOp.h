@@ -239,9 +239,9 @@ public:
     void accumulateColumn(AggregateAccumulator& accumulator,
                           BoundAggregateInput& binding, DocSet* domain,
                           int32_t maxDoc) {
-      const ValueNode& root = binding.producer->input->root();
-      BoundValueNode& bound = binding.values->nodes[
-          binding.producer->input->rootNode];
+      // The root column, or the column a single-value reducer reads.
+      const ValueNode& root = binding.producer->input->nodes[binding.columnNode];
+      BoundValueNode& bound = binding.values->nodes[binding.columnNode];
       bool ordinals = root.type == ValueType::COLUMN_ONLY;
       if (ordinals ? bound.stringColumn == nullptr || bound.stringColumn->ords == nullptr
                    : !bound.column) return;
@@ -253,7 +253,7 @@ public:
         auto batch = std::span<const int64_t>(values.data(), count);
         if (ordinals) accumulator.addOrdBatch(
             binding.producerIndex, batch, numOrds, maxSetBytes);
-        else accumulator.addRawBatch(binding.producerIndex, batch, root.columnType);
+        else accumulator.addRawBatch(binding.producerIndex, batch, binding.columnType);
         count = 0;
       };
       int64_t missing = 0;
@@ -419,6 +419,9 @@ public:
     BucketValueType resultType;
     uint32_t entryBytes;
     bool keyedBatches;
+    // keyedBatches, or every input of this segment a bare column with a keyed
+    // raw batch (a reducer over a column holding one value per document).
+    bool segmentKeyedBatches;
 
     ExprStatsOp& thisOp() { return (ExprStatsOp&)getOp(); }
 
@@ -527,7 +530,8 @@ public:
           entryBytes(op.inlineEntryBytes()),
           keyedBatches(static_cast<ExprStatsOp&>(op).inlinesAsColumnBatch()
               && (denseFacetState == nullptr
-                  || denseFacetState->accumulateKeyedRawBatch != nullptr)) {
+                  || denseFacetState->accumulateKeyedRawBatch != nullptr)),
+          segmentKeyedBatches(keyedBatches) {
       if (inlineAggregateStatsForTests != nullptr) {
         inlineAggregateStatsForTests->stateBytesPerBucket.store(
             entryBytes, std::memory_order_relaxed);
@@ -557,7 +561,7 @@ public:
       else addGenericDoc(entry, docid);
     }
 
-    bool acceptsKeyedBatches() const override { return keyedBatches; }
+    bool acceptsKeyedBatches() const override { return segmentKeyedBatches; }
 
     void initEntry(void* entry) override {
       if (denseFacetState != nullptr) {
@@ -570,7 +574,7 @@ public:
     void updateKeyedBatch(char* states, size_t stride,
                           std::span<const int64_t> keys,
                           std::span<const int32_t> docs) override {
-      assert(keyedBatches);
+      assert(segmentKeyedBatches);
       if (segmentFailure != AggregateFailure::NONE) {
         for (int64_t key : keys) {
           void* entry = states + (size_t)key * stride;
@@ -683,6 +687,13 @@ public:
         bindings.clear();
         segmentFailure = AggregateFailure::VALUE_EVALUATION;
       }
+      segmentKeyedBatches = keyedBatches || (denseFacetState == nullptr
+          && !thisOp().aggregate.hasIndirectStates && !bindings.empty()
+          && std::ranges::all_of(bindings, [](const BoundAggregateInput& binding) {
+               const auto& state = binding.producer->resolved.state;
+               return binding.bareColumn && state.inlineCapable
+                   && state.accumulateKeyedRawBatch != nullptr;
+             }));
     }
 
     void LUXIR_NOINLINE rewind() override {
@@ -690,7 +701,7 @@ public:
       // Rebuild only those iterators when the driver starts another doc walk.
       for (BoundAggregateInput& binding : bindings) {
         if (binding.columnIterator == nullptr) continue;
-        auto& node = binding.values->nodes[binding.producer->input->rootNode];
+        auto& node = binding.values->nodes[binding.columnNode];
         node.bulkIterator.reset();
         node.bulkIterator.emplace(*node.column);
         binding.columnIterator = &*node.bulkIterator;
@@ -701,6 +712,7 @@ public:
       unused(segnum);
       bindings.clear();
       segmentFailure = AggregateFailure::NONE;
+      segmentKeyedBatches = keyedBatches;
     }
 
     void fillResult(std::span<char*> entries,

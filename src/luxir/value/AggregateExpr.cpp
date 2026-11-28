@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <string_view>
@@ -420,6 +421,36 @@ void bindAggregateOrdinals(AggregateProgram& program, IndexReader& reader,
   }
 }
 
+namespace {
+
+// Whether the producer's input, a reducer over a column holding one value per
+// document in this segment, may feed the aggregate the raw column value: the
+// raw path then folds exactly what the reducer would have produced. min and
+// max of one value are that value. A sum is too for integers; for floating
+// values it also drops a non-finite value and reads -0.0 as 0.0, which a
+// floating sum or average cannot tell apart from adding the value itself once
+// the column's bounds rule out non-finite values.
+bool rawSingleValue(const AggregateProducer& producer, const BoundValueProgram& values) {
+  uint32_t column = values.nodes[producer.input->rootNode].singleValueColumn;
+  if (column == UINT32_MAX || producer.countsColumnValues()
+      || producer.resolved.state.accumulateRawPoint == nullptr
+      || producer.resolved.state.accumulateRawBatch == nullptr) {
+    return false;
+  }
+  const ValueNode& root = producer.input->root();
+  if (root.opcode == ValueOpcode::MIN || root.opcode == ValueOpcode::MAX) return true;
+  if (root.opcode != ValueOpcode::NONE) return false;  // avg yields a double over integers
+  FieldType::Type type = producer.input->nodes[column].columnType;
+  if (type != FieldType::FLOAT && type != FieldType::DOUBLE) return true;
+  const ValueBounds& bounds = values.nodes[column].bounds;
+  std::string_view aggregate = producer.function->name;
+  return (aggregate == "sum" || aggregate == "avg")
+      && bounds.certainty == BoundsCertainty::BOUNDED
+      && std::isfinite(bounds.doubleMin) && std::isfinite(bounds.doubleMax);
+}
+
+} // namespace
+
 std::vector<BoundAggregateInput> bindAggregateInputs(
     const AggregateProgram& program, MemPool& pool,
     IndexReader::Segment& segment, std::span<const AggregateFieldInfos> fields) {
@@ -444,6 +475,13 @@ std::vector<BoundAggregateInput> bindAggregateInputs(
     }
     bool columnScan = root.kind == ValueNodeKind::COLUMN && !root.source && (!strings || root.columnIndexed);
     bool bareColumn = columnScan && !strings && !valueArray(root.type);
+    uint32_t columnNode = producer.input->rootNode;
+    FieldType::Type columnType = root.columnType;
+    if (rawSingleValue(producer, *values)) {
+      columnNode = rootBinding.singleValueColumn;
+      columnType = producer.input->nodes[columnNode].columnType;
+      columnScan = bareColumn = true;
+    }
     BoundValueCounts* valueCounts = nullptr;
     if (producer.countsColumnValues()) {
       valueCounts = pool.make<BoundValueCounts>();
@@ -477,15 +515,16 @@ std::vector<BoundAggregateInput> bindAggregateInputs(
         .values = values,
         .producer = &producer,
         .ordMapping = ordMapping,
-        .columnIterator = bareColumn && !valueCounts && rootBinding.bulkIterator
-            ? &*rootBinding.bulkIterator : nullptr,
+        .columnIterator = bareColumn && !valueCounts && values->nodes[columnNode].bulkIterator
+            ? &*values->nodes[columnNode].bulkIterator : nullptr,
         .valueCounts = valueCounts,
         .accumulateRawPoint = producer.resolved.state.accumulateRawPoint,
         .arguments = producer.arguments,
         .producerStateOffset = (uint32_t)sizeof(AggregateFailure)
             + producer.stateOffset,
         .producerIndex = index,
-        .columnType = root.columnType,
+        .columnNode = columnNode,
+        .columnType = columnType,
         .columnScan = columnScan,
         .bareColumn = bareColumn
     });
