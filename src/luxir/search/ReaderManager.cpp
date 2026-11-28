@@ -77,7 +77,8 @@ void ReaderManager::testReset() {
 }
 
 std::shared_ptr<IndexReader> ReaderManager::getReader(uint64_t freshness_us,
-                                                     std::chrono::steady_clock::time_point deadline) {
+                                                     std::chrono::steady_clock::time_point deadline,
+                                                     logs::DeferredLog* deferLog) {
   checkOpen();
   // A newer commit exists and the caller wants it (freshness_us == 0: always
   // the newest; otherwise only once the reader's commit is older than that).
@@ -154,6 +155,10 @@ std::shared_ptr<IndexReader> ReaderManager::getReader(uint64_t freshness_us,
     opening = true;
     wait.finish(MetricOutcome::OK);
   }
+  // Destroyed after `finished`: without a caller's log, the slow-refresh line
+  // is written once the waiters are released, never under indexReaderMutex.
+  logs::DeferredLog afterOpen;
+  if (!deferLog) deferLog = &afterOpen;
   auto finished = scope_guard([this] {
     {
       std::lock_guard lock(indexReaderMutex);
@@ -195,8 +200,9 @@ std::shared_ptr<IndexReader> ReaderManager::getReader(uint64_t freshness_us,
   publishReader(opened);
   // Searches that need the new reader wait on this reopen, up to their deadlines.
   if (auto nanos = nanosSince(started); logs::slow(logs::settings().slowIndexMs, nanos)) {
-    LOG_INFO("slow reader refresh: collection='{}' took={:.0f}ms segments={} (searches needing it waited)",
-             logName, logs::millis(nanos), opened->segments().size());
+    LOG_DEFERRED(deferLog, info,
+                 "slow reader refresh: collection='{}' took={:.0f}ms segments={} (searches needing it waited)",
+                 logName, logs::millis(nanos), opened->segments().size());
   }
   return opened;
 }

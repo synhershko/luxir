@@ -11,6 +11,7 @@
 #include "IndexReader.h"
 #include "FilterCache.h"
 #include "luxir/index/CommitSnapshot.h"
+#include "luxir/util/log.h"
 
 namespace luxir {
 
@@ -136,9 +137,12 @@ public:
   // performs: the open does not see any one request's deadline, since every
   // waiter shares its result. A caller already past its deadline with a
   // reader and no open in progress takes the reader without opening.
+  // A slow-refresh line goes to `deferLog` (a request writes it after its
+  // reply) or, without one, is written once the waiters are released.
   std::shared_ptr<IndexReader> getReader(uint64_t freshness_us = 0,
                                          std::chrono::steady_clock::time_point deadline
-                                         = std::chrono::steady_clock::time_point::max());
+                                         = std::chrono::steady_clock::time_point::max(),
+                                         logs::DeferredLog* deferLog = nullptr);
   std::shared_ptr<const CommitSnapshot> snapshot() const { return published.load(); }
   std::shared_ptr<Schema> getSchema() const { return snapshot()->schema; }
   // Whether a search ran within idleAfterUs, so a writer publication opens

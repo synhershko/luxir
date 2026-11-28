@@ -178,11 +178,12 @@ void SearchEngine::failBody(SearchRequest& req, std::exception& e, ErrorKind fal
   ErrorInfo info = classifyException(e, fallback);
   // Rejections are the client's doing and can arrive in storms: rate-limit them.
   if (info.kind == ErrorKind::INTERNAL) {
-    LOG_ERROR("Search request failed: tenant='{}' collection='{}' request_id='{}': {}", req.tenant,
-              req.proto.collection, req.proto.request_id, info.message);
+    LOG_DEFERRED(&req.deferredLogs, err, "Search request failed: tenant='{}' collection='{}' request_id='{}': {}",
+                 req.tenant, req.proto.collection, req.proto.request_id, info.message);
   } else {
-    LOG_LIMITED(LOG_WARN, "Search request rejected ({}): tenant='{}' collection='{}' request_id='{}': {}",
-                info.code, req.tenant, req.proto.collection, req.proto.request_id, info.message);
+    LOG_LIMITED_DEFERRED(&req.deferredLogs, warn,
+                         "Search request rejected ({}): tenant='{}' collection='{}' request_id='{}': {}",
+                         info.code, req.tenant, req.proto.collection, req.proto.request_id, info.message);
   }
   req.setError(info);
 }
@@ -396,11 +397,12 @@ void SearchEngine::getResources(SearchRequest& req) {
     // error still reaches the client. One that names a min_commit needs the
     // reopen and waits for it, as its floor check below requires.
     auto deadline = request.min_commit.empty() ? req.io.waitDeadline() : std::chrono::steady_clock::time_point::max();
-    req.reader = collection->getReaderManager().getReader(freshnessUs, deadline);
+    req.reader = collection->getReaderManager().getReader(freshnessUs, deadline, &req.deferredLogs);
     if (!request.min_commit.empty()) {
       auto floor = CommitId::parse(request.min_commit);
       if (req.reader->incarnation() != floor.incarnation || req.reader->commitId() < floor.index_gen)
-        req.reader = collection->getReaderManager().getReader(0);
+        req.reader = collection->getReaderManager().getReader(0, std::chrono::steady_clock::time_point::max(),
+                                                               &req.deferredLogs);
       if (req.reader->incarnation() != floor.incarnation) throw ApiError(ErrorKind::FAILED_PRECONDITION,
           "commit_incarnation_mismatch", "min_commit belongs to a different collection incarnation");
       if (req.reader->commitId() < floor.index_gen) throw ApiError(ErrorKind::UNAVAILABLE,
