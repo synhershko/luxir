@@ -696,3 +696,39 @@ TEST_F(DeclaredReadsTest, termSetPointLookupsMatchTheDictionary) {
     trial(candidates);
   }
 }
+
+// A match or phrase that names an analyzer is read ahead by the terms that
+// analyzer produces, as the parser looks them up, not the field's own. The
+// keyword term "hay needle" lies inside the dictionary's bounds, so the bounds
+// do not drop it.
+TEST_F(DeclaredReadsTest, readAheadUsesTheQueryAnalyzer) {
+  LuxirNode node(lazyConfig());
+  CollectionHelper h(node, "main");
+  index(h, 1);
+  auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+  auto lookedUp = [&](auto&& setup) {
+    auto req = localReq(h.getSearchEngine());
+    auto& q = req->collection("main").topDocs("q");
+    setup(q);
+    DeclaredReads reads(*reader, *h.collection().getSchema(), req->rawRequest(), 0);
+    std::vector<std::string> terms;
+    for (const auto& lookup : reads.termLookups()) terms.push_back(lookup.term);
+    return terms;
+  };
+  using Terms = std::vector<std::string>;
+  EXPECT_EQ((Terms{"hay", "needle"}), lookedUp([](OpCursor& q) { q.matchQuery("body_w", "hay needle"); }));
+  EXPECT_EQ((Terms{"hay needle"}), lookedUp([](OpCursor& q) {
+    q.matchQuery("body_w", "hay needle");
+    std::get<api::Match>(q.rawQuery().kind).analyzer = "keyword";
+  }));
+  EXPECT_EQ((Terms{"hay needle"}), lookedUp([](OpCursor& q) {
+    q.phraseQuery("body_w", {});
+    auto& phrase = std::get<api::PhraseQuery>(q.rawQuery().kind);
+    phrase.text = "hay needle";
+    phrase.analyzer = "keyword";
+  }));
+  EXPECT_TRUE(lookedUp([](OpCursor& q) {
+    q.matchQuery("body_w", "hay needle");
+    std::get<api::Match>(q.rawQuery().kind).analyzer = "no_such_analyzer";
+  }).empty());
+}

@@ -53,13 +53,23 @@ class TermWalk {
     for (size_t i = first; i < out.size(); ++i) out[i].positions = true;
   }
 
-  void terms(std::string_view field, std::string_view text) {
+  // `analyzer` is the query's analyzer option: TEXT input is analyzed with it,
+  // as the parser does; on other fields the parser rejects it.
+  void terms(std::string_view field, std::string_view text, std::string_view analyzer = {}) {
     auto* type = schema.getFieldTypePtr(field);
     if (!type) return;
     if (type->type() == FieldType::TEXT) {
       auto& textType = static_cast<TextFieldType&>(*type);
-      if (!textType.analyzer_) return lookup(field, Mode::ROUTE);
-      auto chain = textType.analyzer_->createChain();
+      const Analyzer* chosen = textType.analyzer_.get();
+      if (!analyzer.empty()) {
+        try {
+          chosen = &schema.queryAnalyzer(analyzer);
+        } catch (const std::exception&) {
+          return;  // an unknown analyzer fails the parse
+        }
+      }
+      if (!chosen) return lookup(field, Mode::ROUTE);
+      auto chain = chosen->createChain();
       Token& token = chain->getToken();
       PackedTerm::TermBuffer scratch;
       chain->setValue(text);
@@ -69,6 +79,8 @@ class TermWalk {
           out.push_back({field, Mode::TERM, std::string(*fitted)});
         }
       }
+    } else if (!analyzer.empty()) {
+      return;
     } else if (type->type() == FieldType::STRING || type->type() == FieldType::ID) {
       std::string term(text);
       if (auto* string = dynamic_cast<StrFieldType*>(type)) string->normalize(term);
@@ -132,13 +144,13 @@ class TermWalk {
   }
 
   void visit(const api::Match& q) {
-    if (auto value = text(q.val ? &*q.val : nullptr)) terms(q.field, *value);
+    if (auto value = text(q.val ? &*q.val : nullptr)) terms(q.field, *value, q.analyzer);
     else lookup(q.field, Mode::ROUTE);
   }
   void visit(const api::PhraseQuery& q) {
     size_t first = out.size();
-    if (!q.text.empty()) terms(q.field, q.text);
-    for (auto word : q.words) terms(q.field, word);
+    if (!q.text.empty()) terms(q.field, q.text, q.analyzer);
+    for (auto word : q.words) terms(q.field, word, q.analyzer);
     for (auto term : q.terms) analyzed(q.field, term);
     phrase(first);
   }
