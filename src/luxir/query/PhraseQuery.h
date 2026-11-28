@@ -480,6 +480,8 @@ public:
           normFreeScorer = context.pool.make<Similarity::BM25Scorer>(
               similarity.getNormFreeScorer(multiplier, (float) idf));
         }
+        // A scorer reads norms only where every term is, so where the first is.
+        context.planRead(PlannedRead::Kind::NORMS, *cachedFieldInfo, cachedTermInfos[0]);
       }
     }
 
