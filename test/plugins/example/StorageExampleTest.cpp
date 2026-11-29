@@ -541,9 +541,12 @@ TEST_F(StorageExampleTest, coldTermQueryWaitsOnRoundsNotSegments) {
       std::string body = "needle";
       // About 100 KB of dictionary: past WHOLE_READ_BYTES, so it is held block by block.
       for (int t = 0; largeDictionary && t < 8000; ++t) body += std::format(" term{:05}x{}", t, i);
-      // In two docs, so the term's postings are a part of their own, not inline.
+      // In two docs, so the term's postings are a part of their own, not inline,
+      // and with a tf of 2 in one, so they take more than the 1 byte a packed
+      // tail of two consecutive tf-1 docs needs: the capped run below admits
+      // no part.
       EXPECT_TRUE(h.indexAll({flatdoc("id", std::to_string(i), "body_w", body),
-                              flatdoc("id", "x" + std::to_string(i), "body_w", "hay needle")},
+                              flatdoc("id", "x" + std::to_string(i), "body_w", "hay needle needle")},
                              UpdateMessage::COMMIT).success);
     }
     auto snapshot = *writer->snapshots.snapshot();

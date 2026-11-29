@@ -74,29 +74,30 @@ class TermsEnum {
   // exactly one ord, so a running cursor replaces a prefix-summed start table.
   const char* suffixCursor = nullptr;
   const char* metadataRuns = nullptr;  // Start of the metadata run lengths.
-  const char* blockEnd = nullptr;  // End of the encoded block.
   uint32_t suffixBytesTotal = 0;
 
-  const char* docsEndRun = nullptr;
+  const char* docsSizeRun = nullptr;
   const char* packedBlocksRun = nullptr;
   const char* dfRun = nullptr;
   const char* ttfCodeRun = nullptr;
   const char* posOffRun = nullptr;
   const char* termImpactRun = nullptr;
   const char* pulsedRun = nullptr;
-  uint32_t docsEndRunLen = 0;
+  uint32_t docsSizeRunLen = 0;
   uint32_t packedBlocksRunLen = 0;
   uint32_t dfRunLen = 0;
   uint32_t ttfCodeRunLen = 0;
   uint32_t posOffRunLen = 0;
   uint32_t termImpactRunLen = 0;
   uint32_t pulsedRunLen = 0;
+  bool pulsedHasBase = false;  // A vint base precedes the pulsed SVB values.
+  uint32_t pulsedBase = 0;
   // Start of term impactCursorOrd's frontier in termImpactRun, so in-order
   // access skips one frontier per term instead of all earlier ones.
   const char* impactCursor = nullptr;
   int32_t impactCursorOrd = 0;
 
-  std::array<uint64_t, Postings::TERMS_BLOCK_SIZE> docsEnds{};
+  std::array<uint64_t, Postings::TERMS_BLOCK_SIZE> docsEnds{};  // Prefix sums of the docs sizes.
   std::array<uint32_t, Postings::TERMS_BLOCK_SIZE> packedBlockCounts{};
   std::array<uint32_t, Postings::TERMS_BLOCK_SIZE> docFreqs{};
   std::array<uint64_t, Postings::TERMS_BLOCK_SIZE> ttfCodes{};
@@ -111,7 +112,9 @@ class TermsEnum {
   mutable const char* dictionary = nullptr;
 
   // Dictionary routing data.
-  const field_parts::Terms::BlockOffset* termBlockOffsets = nullptr;
+  const char* blockOffsets = nullptr;  // Packed block starts within termsIS.
+  uint64_t blockOffsetMask = 0;
+  uint8_t blockOffsetBits = 0;
   const char* trieBase = nullptr;  // Start of the trie bytes.
   int32_t numTermBlocks = 0;
   const field_parts::TermRun* runs = nullptr;
@@ -119,9 +122,6 @@ class TermsEnum {
   int32_t runCount = 0;
   int64_t runLastTermOrd = -1;  // Last term ordinal in the current run.
   int32_t runEndBlockOrd = 0;  // one past the current run's last block ord
-  // Cached offsets within termsIS for the current run.
-  int64_t runTermsBase = 0;
-  int64_t runTermsEnd = 0;
   // The current run's docs, held on first use.
   InputStream runDocs;
   bool runDocsHeld = false;
@@ -214,15 +214,17 @@ public:
       : segmentCore(reader.core()), termData(fieldInfo.terms()), totals(fieldInfo.indexedTotals()),
         flags(fieldInfo.flags), currTerm(pool.alloc(TERM_BUFFER_BYTES), 0) {
     if (!termData) return;
-    auto offsetsBytes = fieldInfo.termBlockOffsets().bytes;
+    numTermBlocks = fieldInfo.termBlockCount();
     // The blocks are data; the offsets and trie that route to them are
     // metadata. A lookup holds the routing data and then only the block it
     // lands in, unless the dictionary is read whole.
-    auto navigation = segmentCore.slice(navigationPart(fieldInfo), ReadClass::METADATA);
+    auto routing = navigationPart(fieldInfo);
+    auto navigation = segmentCore.slice(routing, ReadClass::METADATA);
     if (readsWhole(segmentCore, termData->dictionaryBlocks())) holdDictionary();
-    termBlockOffsets = reinterpret_cast<const field_parts::Terms::BlockOffset*>(navigation.data());
-    numTermBlocks = (int32_t)(offsetsBytes / sizeof(field_parts::Terms::BlockOffset));
-    trieBase = navigation.data() + offsetsBytes;
+    blockOffsets = navigation.data();
+    blockOffsetBits = field_parts::Terms::blockOffsetWidth(termData->dictionaryBytes, numTermBlocks);
+    blockOffsetMask = LinearPack::mask64(blockOffsetBits);
+    trieBase = navigation.data() + (routing.bytes - termData->trieBytes);
     runCount = (int32_t)termData->runs.size();
     runs = termData->runs.data();
     selectRun(runs);
@@ -302,7 +304,7 @@ public:
   }
 
   /// The positions part a consumer of the current term's positions holds
-  /// (PostingsState::positions()): none for a term with inline postings or a
+  /// (PostingsState::positions()): none for a term with an inline position or a
   /// field without positions, the run's positions when they are read whole
   /// (readsWhole()) or the segment holds them already, else only the term's
   /// own range. A run spans up to
@@ -313,7 +315,8 @@ public:
     if (!FieldType::hasPositions(flags) || !run->positions) return {};
     decodePostings();
     uint64_t docsStart = ordInBlock == 0 ? 0 : docsEnds[(size_t)ordInBlock - 1];
-    if (docsStart == docsEnds[(size_t)ordInBlock]) return {};  // inline postings
+    // A pulsed term inlines its position only when it has one; see Postings::pulses.
+    if (docsStart == docsEnds[(size_t)ordInBlock] && totalTermFreq() == 1) return {};
     if (runPositionsWhole) return run->positions;
     auto start = (uint64_t)locOfPositionsForTermBlock + posOffsets[(size_t)ordInBlock];
     auto end = (uint64_t)locOfPositionsForTermBlock + posOffsets[(size_t)ordInBlock + 1];
@@ -391,7 +394,6 @@ public:
       const auto& sourceRun = runs[runOrd];
       int32_t firstBlock = sourceRun.firstBlockOrd;
       int32_t endBlock = runEndBlock(termData->runs, runOrd, numTermBlocks);
-      auto sourceBase = (int64_t)sourceRun.dictionaryStart;
       int32_t count = endBlock - firstBlock;
       assert(count > 0);
       int32_t samples = (count - 1) / stride + 1;
@@ -402,11 +404,12 @@ public:
       size_t outputBase = blocks.size();
       for (int32_t i = 0; i < samples; i++) {
         int32_t blockOrd = firstBlock + i * stride;
-        input.seek(sourceBase + termBlockOffsets[blockOrd]);
+        input.seek(blockOffset(blockOrd));
         PackedTerm first = input.readPackedTerm();
         blocks.push_back({std::string(first.data(), first.size()), 0});
         docsOffsets[(size_t) i] = input.readVlong();
-        posOffsets[(size_t) i] = input.readVlong();
+        posOffsets[(size_t) i] =
+            FieldType::hasPositions(flags) ? input.readVlong() : 0;
       }
 
       for (int32_t i = 0; i < samples; i++) {
@@ -574,13 +577,19 @@ public:
     state.docsStart = locOfDocsForTermBlock + (int64_t) startOffset;
     state.docsEnd = locOfDocsForTermBlock + (int64_t) endOffset;
 
-    if (state.docsStart == state.docsEnd) {
+    // A pulsed term (Postings::pulses) has no docs stream; its doc is
+    // pulsedDoc, and its position is pulsedPos when it has only one.  Any
+    // other positions are read from posIS like a docs-stream term's.
+    bool pulsed = state.docsStart == state.docsEnd;
+    bool inlinePosition = pulsed && state.totalTermFreq == 1;
+    if (pulsed) {
       assert((pulsedMask & (1u << (uint32_t) ordInBlock)) != 0);
+      assert(Postings::pulses(state.docFreq));
       uint32_t pulsedOrd = std::popcount(
           pulsedMask & ((1u << (uint32_t) ordInBlock) - 1));
       uint32_t valueIndex = pulsedOrd * (state.hasPositions ? 2u : 1u);
-      state.pulsedDoc = (int32_t) pulsedValues[valueIndex];
-      if (state.hasPositions) {
+      state.pulsedDoc = (int32_t) (pulsedBase + pulsedValues[valueIndex]);
+      if (state.hasPositions && inlinePosition) {
         state.pulsedPos = (int32_t) pulsedValues[valueIndex + 1];
       }
     } else {
@@ -603,13 +612,13 @@ public:
         state.docsEnd -= state.docsStart;
         state.docsStart = 0;
       }
-      if (state.hasPositions) {
-        // Only located here: a consumer of positions holds them.
-        state.core = &segmentCore;
-        state.positionsPart = positionsPart();
-        state.posStart = runPositionsWhole
-            ? locOfPositionsForTermBlock + (int64_t) posOffsets[(size_t) ordInBlock] : 0;
-      }
+    }
+    if (state.hasPositions && !inlinePosition) {
+      // Only located here: a consumer of positions holds them.
+      state.core = &segmentCore;
+      state.positionsPart = positionsPart();
+      state.posStart = runPositionsWhole
+          ? locOfPositionsForTermBlock + (int64_t) posOffsets[(size_t) ordInBlock] : 0;
     }
     return state;
   }
@@ -624,9 +633,15 @@ protected:
     }
   }
 
-  uint32_t readMetadataRunLen(const char*& p, const char* end) {
+  // Byte length of a metadata run. Its alternate encoding flag goes to
+  // `alternate`; runs without one never set it.
+  uint32_t readMetadataRunLen(const char*& p, const char* end, bool* alternate = nullptr) {
     uint32_t code = InputStream::readVint(p, end);
-    assert((code & 1u) == 0);
+    if (alternate) {
+      *alternate = (code & 1u) != 0;
+    } else {
+      assert((code & 1u) == 0);
+    }
     return code >> 1u;
   }
 
@@ -647,44 +662,45 @@ protected:
     // asks for them.  This keeps block entry and pure term scans on the
     // hashes/lengths/suffix path.  See TextWriter::flushTerms for the
     // byte-length code and run order.  A zero byte length marks an all-default
-    // run for docsEnd/packedBlocks/df/ttfCode/posOff; pulsedRun still uses
+    // run for docsSize/packedBlocks/df/ttfCode/posOff; pulsedRun still uses
     // zero length only for the existing empty-payload case.
+    const char* end = blockEnd();
     const char* p = metadataRuns;
-    docsEndRunLen = readMetadataRunLen(p, blockEnd);
-    packedBlocksRunLen = readMetadataRunLen(p, blockEnd);
-    dfRunLen = readMetadataRunLen(p, blockEnd);
-    ttfCodeRunLen = FieldType::hasFreqs(flags) ? readMetadataRunLen(p, blockEnd) : 0;
-    posOffRunLen = FieldType::hasPositions(flags) ? readMetadataRunLen(p, blockEnd) : 0;
-    termImpactRunLen = hasTermImpacts() ? readMetadataRunLen(p, blockEnd) : 0;
-    pulsedRunLen = readMetadataRunLen(p, blockEnd);
+    docsSizeRunLen = readMetadataRunLen(p, end);
+    packedBlocksRunLen = readMetadataRunLen(p, end);
+    dfRunLen = readMetadataRunLen(p, end);
+    ttfCodeRunLen = FieldType::hasFreqs(flags) ? readMetadataRunLen(p, end) : 0;
+    posOffRunLen = FieldType::hasPositions(flags) ? readMetadataRunLen(p, end) : 0;
+    termImpactRunLen = hasTermImpacts() ? readMetadataRunLen(p, end) : 0;
+    pulsedRunLen = readMetadataRunLen(p, end, &pulsedHasBase);
 
-    docsEndRun = p;
-    p += docsEndRunLen;
-    assert(p <= blockEnd);
+    docsSizeRun = p;
+    p += docsSizeRunLen;
+    assert(p <= end);
     packedBlocksRun = p;
     p += packedBlocksRunLen;
-    assert(p <= blockEnd);
+    assert(p <= end);
     dfRun = p;
     p += dfRunLen;
-    assert(p <= blockEnd);
+    assert(p <= end);
     if (FieldType::hasFreqs(flags)) {
       ttfCodeRun = p;
       p += ttfCodeRunLen;
-      assert(p <= blockEnd);
+      assert(p <= end);
     } else {
       ttfCodeRun = nullptr;
     }
     if (FieldType::hasPositions(flags)) {
       posOffRun = p;
       p += posOffRunLen;
-      assert(p <= blockEnd);
+      assert(p <= end);
     } else {
       posOffRun = nullptr;
     }
     if (hasTermImpacts()) {
       termImpactRun = p;
       p += termImpactRunLen;
-      assert(p <= blockEnd);
+      assert(p <= end);
     } else {
       termImpactRun = nullptr;
     }
@@ -692,7 +708,7 @@ protected:
     impactCursorOrd = 0;
     pulsedRun = p;
     p += pulsedRunLen;
-    assert(p <= blockEnd);
+    assert(p <= end);
     metadataRunsParsed = true;
   }
 
@@ -712,7 +728,7 @@ protected:
       return;
     }
     // Tier 1 metadata: term statistics only.  This decodes df and, for fields
-    // with freqs, ttfCode.  It deliberately does not touch docsEnd,
+    // with freqs, ttfCode.  It deliberately does not touch docsSize,
     // packedBlocks, posOff, or pulsed values, so stats-only callers do not pay
     // to open postings.
     parseMetadataRuns();
@@ -741,24 +757,22 @@ protected:
     if (postingsDecoded) {
       return;
     }
-    // Tier 2 metadata: data needed to construct DocsEnum.  docsEnd supplies
+    // Tier 2 metadata: data needed to construct DocsEnum.  docsSize supplies
     // docs slices, packedBlocks describes their packed codec
     // blocks, posOff supplies positions starts, and pulsedRun supplies inline
     // doc/pos payloads for single-occurrence terms.
     parseMetadataRuns();
     uint32_t n = blockTermCount();
-    if (docsEndRunLen == 0) {
+    if (docsSizeRunLen == 0) {
       assert((pulsedMask & validPulsedMask()) == validPulsedMask());
       std::fill_n(docsEnds.begin(), n, 0);
     } else {
-      const char* p = docsEndRun;
-      const char* end = docsEndRun + docsEndRunLen;
-      [[maybe_unused]] uint64_t prevDocsEnd = 0;
+      const char* p = docsSizeRun;
+      const char* end = docsSizeRun + docsSizeRunLen;
+      uint64_t docsEnd = 0;
       for (uint32_t i = 0; i < n; i++) {
-        uint64_t docsEnd = InputStream::readVlong(p, end);
-        assert(docsEnd >= prevDocsEnd);
+        docsEnd += InputStream::readVlong(p, end);
         docsEnds[i] = docsEnd;
-        prevDocsEnd = docsEnd;
       }
       assert(p == end);
     }
@@ -787,7 +801,10 @@ protected:
 
     uint32_t pulsedTerms = std::popcount(pulsedMask & validPulsedMask());
     uint32_t pulsedCount = pulsedTerms * (FieldType::hasPositions(flags) ? 2u : 1u);
-    decodeSVBRun(pulsedRun, pulsedRunLen, pulsedValues.data(), pulsedCount);
+    const char* data = pulsedRun;
+    const char* end = data + pulsedRunLen;
+    pulsedBase = pulsedHasBase ? InputStream::readVint(data, end) : 0;
+    decodeSVBRun(data, (uint32_t) (end - data), pulsedValues.data(), pulsedCount);
     postingsDecoded = true;
   }
 
@@ -839,7 +856,7 @@ protected:
 
   int32_t pulsedDoc() {
     decodePostings();
-    return (int32_t) pulsedValues[pulsedValueIndex()];
+    return (int32_t) (pulsedBase + pulsedValues[pulsedValueIndex()]);
   }
 
   int32_t pulsedPos() {
@@ -880,12 +897,10 @@ protected:
     return runDocsWhole ? run->docs : run->docs.subSlice(offset, bytes);
   }
 
-  // A block's offsets within the dictionary; it must be in the current run.
+  // A block's offsets within the dictionary. Blocks are contiguous across runs.
   std::pair<uint64_t, uint64_t> blockExtent(int32_t blockOrd) const {
-    assert(blockOrd >= run->firstBlockOrd && blockOrd < runEndBlockOrd);
-    auto start = (uint64_t)runTermsBase + termBlockOffsets[blockOrd];
-    auto end = blockOrd + 1 < runEndBlockOrd ? (uint64_t)runTermsBase + termBlockOffsets[blockOrd + 1]
-                                             : (uint64_t)runTermsEnd;
+    auto start = (uint64_t)blockOffset(blockOrd);
+    auto end = blockOrd + 1 < numTermBlocks ? (uint64_t)blockOffset(blockOrd + 1) : termData->dictionaryBytes;
     return {start, end};
   }
 
@@ -912,8 +927,6 @@ protected:
     bool hasNext = run + 1 != runs + runCount;
     runLastTermOrd = hasNext ? (run + 1)->firstTermOrd - 1 : totals.numTerms - 1;
     runEndBlockOrd = hasNext ? (run + 1)->firstBlockOrd : numTermBlocks;
-    runTermsBase = (int64_t)run->dictionaryStart;
-    runTermsEnd = (int64_t)(hasNext ? (run + 1)->dictionaryStart : termData->dictionaryBytes);
     runDocsHeld = false;
     runDocsWhole = wholeReads || !run->docs || readsWhole(segmentCore, run->docs);
     // Held already (a scan or another reader holds it), the whole run costs
@@ -922,9 +935,17 @@ protected:
         || segmentCore.held(run->positions);
   }
 
+  // Offset of a term block within the dictionary.
+  int64_t blockOffset(int32_t block) const {
+    assert(block >= 0 && block < numTermBlocks);
+    return (int64_t) LinearPack::select64(blockOffsets, (uint32_t) block, blockOffsetBits, blockOffsetMask);
+  }
+
+  // End of the loaded block: termsIS holds that block alone.
+  const char* blockEnd() const { return termsIS.ptr(termsIS.size()); }
+
   PackedTerm firstTermForNextBlock(int32_t nextBlock) const {
-    auto base = nextBlock < runEndBlockOrd ? runTermsBase : runTermsEnd;
-    return wholeDictionary().readPackedTerm(base + termBlockOffsets[nextBlock]);
+    return wholeDictionary().readPackedTerm(blockOffset(nextBlock));
   }
 
   // Seeks to termBlockIndex and reads the eager block-entry state from the
@@ -950,15 +971,24 @@ protected:
     ordInBlock = 0;
     maxOrdInBlock = (int32_t) std::min<int64_t>(Postings::TERMS_BLOCK_SIZE - 1,
                                                 runLastTermOrd - startingOrd);
-    blockEnd = termsIS.ptr(termsIS.size());
 
     // see TextWriter::flushTerms
     startingTerm = termsIS.readPackedTerm();
     locOfDocsForTermBlock = (int64_t)termsIS.readVlong();
-    locOfPositionsForTermBlock = (int64_t)termsIS.readVlong();
+    locOfPositionsForTermBlock = 0;
+    if (FieldType::hasPositions(flags)) {
+      locOfPositionsForTermBlock = (int64_t) termsIS.readVlong();
+    }
     blockPrefixLen = (uint8_t) termsIS.readByte();
-    memcpy(&pulsedMask, termsIS.ptr(), sizeof(pulsedMask));
-    termsIS.skip(sizeof(pulsedMask));
+    uint8_t pulsedMaskCode = (uint8_t) termsIS.readByte();
+    if (pulsedMaskCode == Postings::PULSED_MASK_EXPLICIT) {
+      memcpy(&pulsedMask, termsIS.ptr(), sizeof(pulsedMask));
+      termsIS.skip(sizeof(pulsedMask));
+    } else {
+      assert(pulsedMaskCode == Postings::PULSED_MASK_NONE
+             || pulsedMaskCode == Postings::PULSED_MASK_ALL);
+      pulsedMask = pulsedMaskCode == Postings::PULSED_MASK_ALL ? validPulsedMask() : 0;
+    }
     suffixBytesTotal = termsIS.readVint();
 
     copyIntoTerm((char*) currTerm.ptr(), (const char*) startingTerm.ptr(), startingTerm.memorySize());
@@ -978,7 +1008,7 @@ protected:
     suffixCursor = suffixBlob;
     termsIS.skip(suffixBytesTotal);
     metadataRuns = termsIS.ptr();
-    assert(metadataRuns <= blockEnd);
+    assert(metadataRuns <= blockEnd());
 
 #ifndef NDEBUG
     // The cursor walks the blob by suffixLens alone, so the writer's declared
