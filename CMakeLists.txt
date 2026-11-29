@@ -37,8 +37,8 @@ if(CMAKE_HOST_APPLE)
 endif()
 
 project(Luxir VERSION 0.5.0)
-# Marks builds that are not a release. Empty on a release branch.
-set(LUXIR_VERSION_SUFFIX "-dev")
+# Marks builds that are not a release. Empty on a release branch (this is one).
+set(LUXIR_VERSION_SUFFIX "")
 # The reported version. Cached so packaging can read it.
 set(LUXIR_VERSION "${PROJECT_VERSION}${LUXIR_VERSION_SUFFIX}" CACHE INTERNAL "Reported version")
 set(CMAKE_CXX_STANDARD 26)
