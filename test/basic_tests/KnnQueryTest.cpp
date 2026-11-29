@@ -745,7 +745,7 @@ TEST_F(KnnQueryTest, routedPreparedFilterUsesParentBaseDomain) {
 // the owning doc (one hit per doc, best score) via the valueRank->docId column.
 // An interleaved no-vector doc ("g") makes identity (valueRank==docId) resolve a
 // vector to the wrong doc, so its absence from the results proves the reverse map
-// is used.  A delete phase then exercises the multi-valued is_member resolve path.
+// is used. The delete phase checks that removing a doc excludes all its vectors.
 TEST_F(KnnQueryTest, multiValuedGrouping) {
   CollectionHelper h("main");
   installMultiVecSchema(h.collection(), api::VectorMetric::L2);
@@ -774,8 +774,7 @@ TEST_F(KnnQueryTest, multiValuedGrouping) {
     EXPECT_NE(id, "g") << "no-vector doc must not appear (reverse map mis-resolved?)";
   req->done();
 
-  // Delete "a" (owns the top vectors): its vectors must be filtered inside FAISS
-  // via the map + liveDocs, leaving only "b".
+  // Deleting "a" excludes both of its vectors, leaving only "b".
   std::vector<std::string> del{"a"};
   h.deleteByIds(del, UpdateMessage::COMMIT);
 
@@ -980,13 +979,8 @@ TEST_F(KnnQueryTest, multiValuedSurvivesMerge) {
   req->done();
 }
 
-// Deletes: deleted docs should not show up, even though FAISS still has
-// their vectors.  liveDocs filtering happens inside FAISS via IDSelector.
-//
-// Mixes in a no-vector doc ("g") so the column is sparse.  Without the
-// valueRank -> docRank lookup, IDSelector::is_member would test the wrong
-// docRank against liveDocs and either filter the wrong doc or fail to filter
-// the deleted one.
+// A no-vector doc makes the column sparse, so a vector rank can differ from
+// the doc ID whose liveness determines eligibility.
 TEST_F(KnnQueryTest, filtersDeletedDocs) {
   CollectionHelper h("main");
   installVecSchema(h.collection(), api::VectorMetric::L2);
@@ -997,10 +991,6 @@ TEST_F(KnnQueryTest, filtersDeletedDocs) {
   //   2 -> b [0.9, 0.1, 0]
   //   3 -> c [0, 1, 0]
   //   4 -> d [0, 0, 1]
-  // Delete docRank 0 (=a).  If IDSelector mistakenly used valueRank as
-  // docRank, deleting "a" would be checked against docRank 0 (correct here
-  // by coincidence), but deleting "b" would check docRank 1 (=g, irrelevant)
-  // instead of docRank 2.  Test for "b" deletion below would surface that.
   h.index(flatdoc("id", std::string("a"), "embedding_v", std::vector<float>{1, 0, 0}));
   h.index(flatdoc("id", std::string("g")));
   h.index(flatdoc("id", std::string("b"), "embedding_v", std::vector<float>{0.9f, 0.1f, 0}));
@@ -1981,8 +1971,7 @@ TEST_F(KnnQueryTest, booleanMinMatchWithRequiredConstrains) {
   req->done();
 }
 
-// Stress the IDSelector path: delete most of the docs and verify we still
-// get k live docs back.
+// Deleting most of the docs still leaves k live neighbors.
 TEST_F(KnnQueryTest, manyDeletes) {
   CollectionHelper h("main");
   installVecSchema(h.collection(), api::VectorMetric::L2);
@@ -1994,8 +1983,7 @@ TEST_F(KnnQueryTest, manyDeletes) {
   }
   h.commit({"*"});
 
-  // Delete the 4 closest - d4 and d5 are the only live docs.  Without
-  // IDSelector this would need overfetchFactor >= 4; with it, k=2 just works.
+  // Delete the four closest docs so only d4 and d5 can fill k.
   std::vector<std::string> dels{"d0", "d1", "d2", "d3"};
   h.deleteByIds(dels, UpdateMessage::COMMIT);
 
@@ -2493,6 +2481,32 @@ TEST_F(KnnQueryTest, exactWitnessesDoNotReplaceFilteredCoverage) {
   }
 }
 
+TEST_F(KnnQueryTest, densePqBlockCountsBytesForEveryScoredCode) {
+  ForceIvfGuard routing;
+  IvfTestGuard ivf;
+  CollectionHelper h("main");
+  installVecSchema(h.collection(), api::VectorMetric::L2, pqAnn(1, 2, 2), 4);
+  for (int i = 0; i < 256; i++)
+    h.index(flatdoc("id", std::to_string(i), "keep_s", i % 8 ? "yes" : "no",
+        "emb_v", std::vector<float>{(float)i + 1, 0, 0, 0}));
+  h.commit({"*"});
+
+  KnnQuery::Stats stats;
+  SearchOverridesGuard saved(KnnQuery::statsForTests);
+  KnnQuery::statsForTests = &stats;
+  auto req = localReq(h.getSearchEngine());
+  auto& cur = req->topDocs("q");
+  configKnn(cur, "emb_v", {0, 0, 0, 0}, 5, 1);
+  addMatchFilter(cur, "keep_s", "yes");
+  req->execute(false);
+  ASSERT_OK(req);
+  const auto& work = stats.work;
+  EXPECT_EQ(224, work.selectorPasses);
+  EXPECT_EQ(256, work.pqScores);
+  // One byte per PQ code and four floats per terminal read.
+  EXPECT_EQ(work.pqScores + (work.seedReads + work.remainingReads) * 16, work.scoreBytes);
+}
+
 TEST_F(KnnQueryTest, filteredBreadthProjectsFromEligibleYield) {
   ForceIvfGuard forceIvf;
   IvfTestGuard ivf(16);
@@ -2966,7 +2980,7 @@ TEST_F(KnnQueryTest, exactScanOfOneSegmentSplitsIntoRankRanges) {
 }
 
 // Unfiltered queries on a segment with deletes use the rank-space liveness
-// bitmap as the whole FAISS selector, built ONCE per liveDocs generation and
+// bitmap as their eligibility set, built once per liveDocs generation and
 // cached on LiveDocs: a second query must not rebuild it, and a commit
 // with new deletes must.  Results stay correct against the exact contract in
 // both generations (the bitmap IS the eligibility filtering here - a stale
@@ -3778,8 +3792,8 @@ TEST_F(KnnQueryTest, ivfPqMultiValuedDeletesClearAllRanks) {
 // Forces the widen loop past round 1 on an IVF segment so the seen-fold
 // fires: the pooled-hit set becomes per-segment eligible bitmaps (seeded
 // from the rank-live bitmap, so the deleted near-doc must STAY excluded on
-// deepen rounds) handed to FAISS as the NOT-pooled selector - depth rounds
-// then return only fresh hits.  A 40-vector doc hogs the small first-round
+// deepen rounds). The scanner probes these bitmaps so depth rounds return
+// only fresh hits.  A 40-vector doc hogs the small first-round
 // pool (refine_candidates=8 -> targetDocReq=8 docs, round 1 yields ~1);
 // the loop must still surface the runner-up docs and match exact.
 TEST_F(KnnQueryTest, ivfDeepenExcludesPooledAndDeleted) {
@@ -4442,13 +4456,8 @@ TEST_F(KnnQueryTest, filteredFlatWalkMatchesCosineOracle) {
           if (deletes && (doc == 13 || doc == 100)) continue;
           liveDocs += !vectors[doc].empty(); liveVectors += (int64_t)vectors[doc].size();
         }
-        if (multi && deletes) {
-          EXPECT_GE(unfiltered.eligibleDocs, liveDocs);
-          EXPECT_EQ(vr.numVectors(), unfiltered.eligibleVectors);
-        } else {
-          EXPECT_EQ(liveDocs, unfiltered.eligibleDocs);
-          EXPECT_EQ(liveVectors, unfiltered.eligibleVectors);
-        }
+        EXPECT_EQ(liveDocs, unfiltered.eligibleDocs);
+        EXPECT_EQ(multi && deletes ? vr.numVectors() : liveVectors, unfiltered.eligibleVectors);
         auto counts = KnnQuery::countEligible(vr, domain, seg.liveDocs(), seg.maxDoc());
         EXPECT_EQ((int64_t)expected.size(), counts.eligibleDocs);
         EXPECT_FALSE(counts.unfiltered);
@@ -5563,9 +5572,25 @@ TEST_F(KnnQueryTest, runtimeCompletionDistinguishesFarAndIndependentFilters) {
   }
 }
 
+TEST_F(KnnQueryTest, deletedMultiValuedDocDoesNotCauseUnderfillWarning) {
+  CollectionHelper h("main");
+  installMultiVecSchema(h.collection(), api::VectorMetric::L2);
+  for (std::string id : {"a", "b"})
+    h.index(flatdoc("id", id, "emb_vs", std::vector<std::vector<float>>{{1, 0}, {0, 1}}));
+  h.index(flatdoc("id", "c"));
+  h.commit({"*"});
+  h.deleteByIds({"b"}, UpdateMessage::COMMIT);
+
+  auto req = localReq(h.getSearchEngine());
+  configKnn(req->topDocs("q"), "emb_vs", {1, 0}, 2, 0, 0, true);
+  req->execute();
+  ASSERT_OK(req);
+  EXPECT_EQ((std::vector<std::string>{"a"}), resultIds(*req));
+  EXPECT_TRUE(req->respWarnings().empty());
+}
+
 TEST_F(KnnQueryTest, explicitNprobeUnderfillWarns) {
-  // An explicit nprobe never deepens, so a filter anti-correlated with the
-  // probed lists underfills k; the response says so.
+  // An explicit nprobe caps breadth, and the matching docs are outside the probed lists.
   ForceIvfGuard forceIvf;
   IvfTestGuard ivf;
   CollectionHelper h("main");
@@ -5587,43 +5612,47 @@ TEST_F(KnnQueryTest, explicitNprobeUnderfillWarns) {
   EXPECT_EQ("field 'emb_v': returned 0 of k=3 docs; eligible_docs=52; nprobe_pinned=true", warnings[0].message);
 }
 
-TEST_F(KnnQueryTest, zeroYieldFilterCompletesBeforeDoubling) {
-  ForceIvfGuard forceIvf;
+TEST_F(KnnQueryTest, pinnedNprobeIgnoresEarlierRankLivenessBuild) {
+  ForceIvfGuard routing;
   IvfTestGuard ivf;
-  SearchOverridesGuard saved(KnnQuery::tuning.completion, KnnQuery::statsForTests, KnnQuery::tuning.plannerCosts);
-  KnnQuery::tuning.completion = KnnQuery::Completion::AUTO;
-  // An exact pass costs about 0.6 of a full scan: a doubling round stays
-  // cheaper than exact, while the whole remaining scan does not.
-  KnnQuery::tuning.plannerCosts.units.fill(0);
-  KnnQuery::tuning.plannerCosts.units[KnnPlanner::EXACT_DIM] = 3;
-  KnnQuery::tuning.plannerCosts.units[KnnPlanner::ENTRY_BITMAP] = 2;
   CollectionHelper h("main");
-  installVecSchema(h.collection(), api::VectorMetric::L2, pqAnn(64, 2, 2), 4);
-  for (int i = 0; i < 8192; i++)
-    h.index(flatdoc("id", std::to_string(i), "far_s", i >= 7372 ? "yes" : "no",
-        "independent_s", i % 10 == 0 ? "yes" : "no", "emb_v", std::vector<float>{(float)i + 1, 0, 0, 0}));
-  h.commit({"*"});
-  for (std::string filter : {"far_s", "independent_s"}) {
-    std::vector<std::string> expected;
-    for (bool exact : {true, false}) {
-      KnnQuery::Stats stats;
-      KnnQuery::statsForTests = &stats;
-      auto req = localReq(h.getSearchEngine());
-      auto& cur = req->topDocs("q");
-      configKnn(cur, "emb_v", {0, 0, 0, 0}, 3, 0, 0, exact);
-      addMatchFilter(cur, filter, "yes");
-      req->execute(false);
-      ASSERT_OK(req);
-      if (exact) { expected = resultIds(*req); continue; }
-      EXPECT_EQ(expected, resultIds(*req));
-      if (filter == "independent_s") { EXPECT_EQ(0, stats.switches.load()); continue; }
-      // Round one finds no eligible code, so the scan to the examined
-      // target is priced at once; doubling took one more IVF round.
-      ASSERT_EQ(1u, stats.completions.size());
-      EXPECT_EQ(1, stats.completions[0].round);
-      EXPECT_EQ(2, stats.rounds.load());
+  installMultiVecSchema(h.collection(), api::VectorMetric::L2, pqAnn(32, 2, 2), 4);
+  for (std::string segment : {"a", "b"}) {
+    int count = segment == "a" ? 256 : 32;
+    for (int i = 0; i < count; i++)
+      h.index(flatdoc("id", segment + std::to_string(i), "segment_s", segment,
+          "emb_vs", std::vector<std::vector<float>>{{(float)i + 1, 0, 0, 0}}));
+    if (segment == "b") {
+      std::vector<std::vector<float>> values;
+      for (int i = 0; i < 4096; i++) values.push_back({(float)i + 1, 0, 0, 0});
+      h.index(flatdoc("id", "heavy", "segment_s", segment, "emb_vs", values));
     }
+    h.commit({"*"});
   }
+  h.deleteByIds({"heavy"}, UpdateMessage::COMMIT);
+  auto reader = h.getIndexWriter()->snapshots.readers.getReader();
+  ASSERT_EQ(2u, reader->segments().size());
+
+  auto search = [&](std::string_view segment) {
+    auto req = localReq(h.getSearchEngine());
+    auto& cur = req->collection("main").profile().topDocs("q");
+    configKnn(cur, "emb_vs", {0, 0, 0, 0}, 100, 4);
+    cur.limit(-1);
+    addMatchFilter(cur, "segment_s", segment);
+    req->execute(reader, false);
+    EXPECT_OK(req);
+    std::optional<double> reference;
+    if (req->ok() && req->responses.back()->proto.profile) {
+      for (const auto& op : req->responses.back()->proto.profile->ops)
+        for (const auto& piece : op.pieces)
+          if (auto n = profileNumber(piece, "reference_nlist")) reference = n;
+    }
+    EXPECT_TRUE(reference.has_value());
+    return std::pair(resultIds(*req), reference);
+  };
+  auto cold = search("a");
+  EXPECT_FALSE(search("b").first.empty());
+  EXPECT_EQ(cold, search("a"));
 }
 
 TEST_F(KnnQueryTest, profileReportsInitialNprobeAndDistinctLists) {
@@ -5742,6 +5771,7 @@ TEST_F(KnnQueryTest, completionPreviewPreservesAllocationAndPins) {
   for (int nprobe : {0, 1}) {
     std::vector<std::string> expected;
     std::vector<RecordedVectorRound> baseline;
+    int64_t allocatorEntries = 0;
     for (auto mode : {KnnQuery::Completion::OFF, nprobe ? KnnQuery::Completion::FORCE : KnnQuery::Completion::AUTO}) {
       KnnQuery::tuning.completion = mode;
       KnnQuery::Stats stats;
@@ -5756,14 +5786,12 @@ TEST_F(KnnQueryTest, completionPreviewPreservesAllocationAndPins) {
       ASSERT_OK(req);
       EXPECT_EQ(0, stats.switches.load());
       if (mode == KnnQuery::Completion::OFF) {
-        expected = resultIds(*req); baseline = rounds;
-        // Live list sizes are cached per deletes generation: only the first
-        // query of the generation probes list ids.
-        if (!nprobe) { EXPECT_GT(rounds.size(), 1u); EXPECT_GT(stats.work.allocatorEntries, 0); }
+        expected = resultIds(*req); baseline = rounds; allocatorEntries = stats.work.allocatorEntries;
+        if (!nprobe) { EXPECT_GT(rounds.size(), 1u); }
       } else {
         EXPECT_EQ(expected, resultIds(*req));
         ASSERT_EQ(baseline.size(), rounds.size());
-        EXPECT_EQ(0, stats.work.allocatorEntries);
+        EXPECT_EQ(allocatorEntries, stats.work.allocatorEntries);
         for (size_t r = 0; r < rounds.size(); r++) {
           EXPECT_EQ(baseline[r].kind, rounds[r].kind);
           EXPECT_EQ(baseline[r].target, rounds[r].target);

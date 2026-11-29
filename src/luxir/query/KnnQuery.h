@@ -7,7 +7,6 @@
 #include <faiss/IndexIVF.h>
 #include <faiss/impl/ResultHandler.h>
 #include <faiss/MetricType.h>
-#include <faiss/impl/IDSelector.h>
 #include <faiss/impl/DistanceComputer.h>
 #include <faiss/impl/RaBitQUtils.h>
 #include <faiss/utils/distances.h>
@@ -97,12 +96,9 @@ namespace luxir {
 /// eligibility predicate: per the PrepareContext contract it is already
 /// live-filtered (liveDocs intersected with any enclosing filter clauses),
 /// and a null domain means no deletes and no filters.  The column engine
-/// checks it directly while scanning docs.  FAISS aux engines pick the
-/// cheapest selector per segment: none when the domain is null, a cached
-/// rank-space liveness
-/// bitmap when the domain is exactly liveDocs (built once per liveDocs
-/// generation, shared across queries), or a resolve-based IDSelector for
-/// per-query filtered domains.
+/// checks it directly while scanning docs. IVF scans use a cached rank-space
+/// liveness bitmap for liveDocs, and either resolve ranks or probe a folded
+/// rank bitmap for a filtered domain. A null domain needs no eligibility test.
 ///
 /// Multi-valued vector fields are supported via the segment's persisted
 /// valueRank->docId column (VectorReader::docForVectorRank).  The exact column
@@ -259,22 +255,20 @@ public:
     const auto& docs = vr.strColReader().docsReader();
     if (docs.noRows()) return {0, 0, unfiltered};
     const auto* bitmap = docs.bitset();
-    if (!vr.multiValued() && (docs.allRows() || domain->type == DocSet::BITSET)) {
-      int64_t count = bitmap
-          ? bitmap->intersectionCardinality(((const BitDocSet*)domain)->bits()) : domain->card();
-      return {count, count, unfiltered};
+    bool walk = vr.multiValued()
+        ? !unfiltered && (domain->type == DocSet::ARRAY
+            || std::min<int64_t>(domain->card(), maxDoc - domain->card()) <= 1024)
+        : bitmap && domain->type == DocSet::ARRAY;
+    if (walk) {
+      VectorSearchWork work;
+      return walkDomainRanges(vr, *domain, maxDoc, work, [](int64_t, int64_t, bool) {});
     }
-    if (unfiltered) return {std::min<int64_t>(vr.docsWithField(), live->numLive()), vr.numVectors()};
-    if (vr.multiValued() && domain->type != DocSet::ARRAY
-        && std::min<int64_t>(domain->card(), maxDoc - domain->card()) > 1024) {
-      int64_t count = bitmap
-          ? bitmap->intersectionCardinality(((const BitDocSet*)domain)->bits()) : domain->card();
-      return {count, count * vr.numVectors() / vr.docsWithField(), false, true};
-    }
-    VectorSearchWork work;
-    auto counts = walkDomainRanges(vr, *domain, maxDoc, work, [](int64_t, int64_t, bool) {});
-    counts.unfiltered = unfiltered;
-    return counts;
+
+    int64_t count = bitmap
+        ? bitmap->intersectionCardinality(((const BitDocSet*)domain)->bits()) : domain->card();
+    if (!vr.multiValued()) return {count, count, unfiltered};
+    if (unfiltered) return {count, vr.numVectors()};
+    return {count, count * vr.numVectors() / vr.docsWithField(), false, true};
   }
 
   // A row in the presence bitmap has at least one vector. The domain is live-filtered.
@@ -381,11 +375,6 @@ public:
   // real search results before the host's pooling and terminal scoring.
   static inline std::function<std::unique_ptr<VectorEngine>(VectorEngine& engine)>
       engineWrapperForTests;
-
-  // Independent-filter passes expected on the lists scanned so far, at or
-  // above which zero observed passes prices completion against the whole
-  // remaining scan (P(0) = e^-16 for an independent filter).
-  static constexpr double ANTI_CORRELATED_EXPECTED_PASSES = 16;
 
   static double projectedScanFraction(double covered, double need, double have) {
     return have > 0 ? covered * (need / have) * tuning.breadthHeadroom : covered * tuning.breadthGrowth;
@@ -1216,7 +1205,7 @@ public:
               DocSet* domain = sourceDomain.empty() ? nullptr : sourceDomain[i];
               eligible = countEligible(vr, domain, seg.liveDocs(), seg.maxDoc());
               segLiveVectorCounts[i] = eligible.unfiltered && !vr.multiValued()
-                  ? eligible.eligibleVectors : liveVectorUpperBound(seg, vr, query.getField());
+                  ? eligible.eligibleVectors : liveVectorUpperBound(seg, vr);
               input.domainSize = domain ? domain->card() : seg.maxDoc();
               input.domain = domain != nullptr;
               input.arrayDomain = domain && domain->type == DocSet::ARRAY;
@@ -1401,7 +1390,6 @@ public:
             .liveVectorCount = segLiveVectorCounts[i],
             .ivfEngine = std::make_unique<SegmentIvfScanner<Groups, Owned>>(
                 *ivf, (int32_t)i, seg, v2dPerSeg[i], domain, rankLivePerSeg[i],
-                rankLivePerSeg[i] ? vaux->listLiveCounts(rankLivePerSeg[i]) : nullptr,
                 metric, query.groups, PreparedQuery{indexQuery, (uint8_t)rabitqQueryBits},
                 vaux->getLists(), interval ? &intervals : nullptr),
           });
@@ -1498,7 +1486,7 @@ public:
       RequestMemResource rankMemory(context.planningContext().memoryTracker, query.getField(), "knn rank eligibility");
       std::vector<RankEligibility> rankEligibility;
       rankEligibility.reserve(numSegs);
-      for (size_t i = 0; i < numSegs; i++) rankEligibility.emplace_back(&rankMemory).logClears = Groups;
+      for (size_t i = 0; i < numSegs; i++) rankEligibility.emplace_back(&rankMemory);
       std::vector<std::span<const uint8_t>> eligibleSpans(numSegs);
       // Completion compares against exact work at the folded count once a
       // multi-valued estimate is replaced by the exact eligible-vector count.
@@ -1696,15 +1684,14 @@ public:
 
         if constexpr (Groups) {
           // Group admission can evict another slot's members. Reopen the
-          // active bounded ranks so covered lists can restore those members:
-          // setting the logged pooled clears back keeps any folded domain.
+          // active bounded ranks so covered lists can restore those members.
           candidateHits.clear(); docHits.clear(); seenDocs.clear(); seenVectors.clear();
           candidatePoolSorted = true;
           perKey = boundedEngine ? membersPerGroup(baseReq, kDocs) : 1;
           groupPool = std::make_unique<BoundedHits<true, VectorEngineHit, betterHit, Owned>>(
               std::min(baseReq, cap), query.groups, v2dSpan, (size_t)perKey);
           for (size_t i = 0; i < numSegs; i++) if (activeIvf[i] && planSegments[i].bounded) {
-            rankEligibility[i].reopen(); segApproxInPool[i] = false;
+            rankEligibility[i].reset(); eligibleSpans[i] = {}; segApproxInPool[i] = false;
             if (seenFolded) seedRanks(i);
           }
           resumeBoundedDepth = boundedEngine && baseEngine->hasCoveredBounded();
@@ -1869,16 +1856,6 @@ public:
           scanFraction = std::min(target, maxFraction);
           auto next = request;
           next.round = VectorSearchRound::BREADTH; next.scanFraction = scanFraction; next.candidates = kReq;
-          // No eligible yield where an independent filter expects many marks
-          // an anti-correlated filter. Zero yield only doubles coverage, so
-          // the cumulative rule would fire rounds later; price reaching the
-          // examined target at the observed rate (one pseudo-pass) instead.
-          if (!examinedDone && eligibleExamined == 0
-              && coveredFraction * ivfEligibleVectors >= ANTI_CORRELATED_EXPECTED_PASSES) {
-            auto toTarget = next;
-            toTarget.scanFraction = std::min(maxFraction, projectedScanFraction(coveredFraction, targetExamined, 1));
-            if (toTarget.scanFraction > scanFraction && tryComplete(toTarget)) continue;
-          }
           if (tryComplete(next)) continue;
           round = VectorSearchRound::BREADTH;
           foldSeen();
@@ -2001,11 +1978,7 @@ public:
               query.field, docHits.size(), kDocs, candidatesExhausted));
         }
       } else if ((int64_t)docHits.size() < std::min(kDocs, allEligibleDocs) && ctx.warnings) {
-        // Approximate effort stopped short of k while more eligible docs
-        // remain; a pinned nprobe never deepens or completes. Checked before
-        // the similarity threshold, which may drop hits by design. Counted
-        // eligible docs are exact except an unfiltered multi-valued segment
-        // with deletes, whose count is an upper bound.
+        // Check before the similarity threshold, which may drop hits by design.
         ctx.warnings->warnOnce("knn_underfill", std::format(
             "field '{}': returned {} of k={} docs; eligible_docs={}; nprobe_pinned={}",
             query.field, docHits.size(), kDocs, allEligibleDocs, query.getNProbe() > 0));
@@ -2073,15 +2046,8 @@ public:
       const HeldInvertedLists& lists;
       KnnIntervalCollector<Groups>* intervals;
 
-      /// Resolve-based eligibility selector over the live-filtered query
-      /// domain (the PrepareContext contract: a present domain already
-      /// includes liveDocs, so there is no separate liveness check).  FAISS
-      /// consults the selector per scanned vector, before the distance, so
-      /// this is the slow path - it is only used for per-query (filtered)
-      /// domains; the unfiltered-with-deletes case uses the cached
-      /// rank-space bitmap via faiss::IDSelectorBitmap instead, and the
-      /// no-deletes no-filter case passes no selector.
-      class LocalDomainSelector final : public faiss::IDSelector {
+      // Before folding a filtered domain, resolve each list rank to its doc.
+      class LocalDomainSelector {
         const SegV2D& v2d;
         DocSet* domain;
         mutable int64_t resolves = 0;
@@ -2090,10 +2056,9 @@ public:
         LocalDomainSelector(const SegV2D& v2d, DocSet* domain) noexcept
           : v2d(v2d), domain(domain) {}
 
-        LUXIR_INLINE bool is_member(faiss::idx_t id) const final {
-          if (id < 0) return false;
+        LUXIR_INLINE bool contains(uint32_t rank) const {
           resolves++;
-          return domain->get(v2d.resolve((int64_t)id));
+          return domain->get(v2d.resolve(rank));
         }
         void addWork(VectorSearchWork& work) const {
           (v2d.mono ? work.resolveMono : v2d.sel ? work.resolveSelect : work.resolveIdentity) += resolves;
@@ -2108,13 +2073,9 @@ public:
       int32_t segOrd;
       const Binding<Owned>& v2d;
       LiveDocs* liveDocs;
-      // Rank-space liveness bitmap, present iff the segment has deletes
-      // (shared from the VectorAuxReader's per-liveGen cache).  liveListSize
-      // always reads it; RoundSelector hands it to FAISS as the eligibility
-      // bitmap when the domain is exactly liveDocs (unfiltered query).
+      // LiveDocs caches this view per field and delete generation. The list
+      // allocator and unfiltered scans use the same rank-space liveness bits.
       std::shared_ptr<const RankLiveBitmap> rankLive;
-      // The overlay's per-list live counts for rankLive's generation.
-      std::shared_ptr<std::atomic<int32_t>[]> listLive;
       // The query domain per the live-filtered contract; domainIsLive marks
       // the unfiltered case (domain == the liveDocs docset) where rank-space
       // bitmaps can stand in for the resolve-based check.
@@ -2128,7 +2089,7 @@ public:
       // probe. Before folding, only the filtered round-one path resolves.
       // Own selector storage for the duration of each scan task.
       class RoundSelector {
-        std::optional<faiss::IDSelectorBitmap> bitmap;
+        const uint8_t* bitmap = nullptr;
         std::optional<LocalDomainSelector> domainSel;
 
       public:
@@ -2139,29 +2100,28 @@ public:
               ? request.eligible[(size_t)eng.segOrd]
               : std::span<const uint8_t>{};
           if (!elig.empty()) {
-            bitmap.emplace(elig.size(), elig.data());
+            bitmap = elig.data();
           } else if (eng.domain != nullptr && !eng.domainIsLive) {
             assert(request.round == VectorSearchRound::BREADTH);
             domainSel.emplace(eng.v2d, eng.domain);
           } else if (eng.domainIsLive) {
-            bitmap.emplace(eng.rankLive->numBytes, eng.rankLive->bits);
+            bitmap = eng.rankLive->bits;
           }
         }
 
         RoundSelector(const RoundSelector&) = delete;
         RoundSelector& operator=(const RoundSelector&) = delete;
 
-        // Both codecs dispatch once per scan, keeping selector kind and
-        // virtual membership calls out of their per-code loops.
+        // Dispatch once per scan so the per-code loop can inline the probe.
         template <class Scan>
         VectorSearchWork withProbe(int64_t numVectors, Scan&& scan) const {
-          if (bitmap) return scan([bits = bitmap->bitmap, numVectors](faiss::idx_t id) LUXIR_INLINE {
-            assert(id >= 0 && id < numVectors);
+          if (bitmap) return scan([bits = bitmap, numVectors](uint32_t id) LUXIR_INLINE {
+            assert(id < numVectors);
             unused(numVectors);
             return (bits[(size_t)id >> 3] >> (id & 7)) & 1;
           });
-          if (domainSel) return scan([sel = &*domainSel](faiss::idx_t id) LUXIR_INLINE {
-            return sel->is_member(id);
+          if (domainSel) return scan([sel = &*domainSel](uint32_t id) LUXIR_INLINE {
+            return sel->contains(id);
           });
           return scan(nullptr);
         }
@@ -2275,19 +2235,16 @@ public:
     public:
       SegmentIvfScanner(faiss::IndexIVF& ivf, int32_t segOrd,
                         IndexReader::Segment& seg, const Binding<Owned>& v2d, DocSet* domain,
-                        std::shared_ptr<const RankLiveBitmap> rankLive,
-                        std::shared_ptr<std::atomic<int32_t>[]> listLive, int32_t metric,
+                        std::shared_ptr<const RankLiveBitmap> rankLive, int32_t metric,
                         const CollapsePlan* groupPlan, PreparedQuery preparedQuery,
                         const HeldInvertedLists& lists, KnnIntervalCollector<Groups>* intervals)
           : groupPlan(groupPlan), lists(lists), intervals(intervals), ivf(ivf), rabitq(dynamic_cast<faiss::IndexIVFRaBitQ*>(&ivf)),
             segOrd(segOrd), v2d(v2d), liveDocs(seg.liveDocs()), rankLive(std::move(rankLive)),
-            listLive(std::move(listLive)),
             domain(domain), domainIsLive(domain != nullptr && liveDocs != nullptr
                                         && domain == &liveDocs->docset()),
             metric(metric), preparedQuery(preparedQuery) {
         assert(preparedQuery.query != nullptr);
         assert((liveDocs != nullptr) == (this->rankLive != nullptr));
-        assert((liveDocs != nullptr) == (this->listLive != nullptr));
         assert(ivf.invlists == &lists);
       }
 
@@ -2315,15 +2272,12 @@ public:
       /// (full selection always sums to ~N).  Under deletes this reads the
       /// cached rank-space liveness bitmap per id (no rank -> doc resolve);
       /// liveness only (not the query domain), matching the live-N
-      /// denominator. The count is query-independent, so the first query of
-      /// a deletes generation to allocate a list publishes it for the rest.
+      /// denominator.
       int64_t liveListSize(faiss::idx_t listId, VectorSearchWork& work) const {
         if (listId < 0 || (size_t)listId >= ivf.nlist) return 0;
         size_t size = lists.list_size((size_t)listId);
         if (size == 0) return 0;
         if (liveDocs == nullptr) return (int64_t)size;
-        auto& cached = listLive[(size_t)listId];
-        if (int32_t count = cached.load(std::memory_order_relaxed); count >= 0) return count;
         HeldInvertedLists::Ids held(lists, (size_t)listId);
         auto listIds = held.span();
 
@@ -2331,7 +2285,6 @@ public:
         const uint8_t* bits = rankLive->bits;
         int64_t liveSize = 0;
         for (uint32_t r : listIds) liveSize += (bits[r >> 3] >> (r & 7)) & 1;
-        cached.store((int32_t)liveSize, std::memory_order_relaxed);
         return liveSize;
       }
 
@@ -2382,8 +2335,7 @@ public:
             oneBitScorer.emplace(ivf.d, preparedQuery.queryBits,
                                  rabitq->rabitq.metric_type == faiss::METRIC_INNER_PRODUCT, preparedQuery.query);
         } else {
-          // Selection happens here, before FAISS: its scanner sees only
-          // passing codes and never calls a selector.
+          // The scan loop selects rows and marks non-members in dense blocks.
           pqScanner.reset(ivf.get_InvertedListScanner(false, nullptr));
           pqScanner->set_query(preparedQuery.query);
         }
@@ -2581,7 +2533,8 @@ public:
         work.oneBitScores = rabitq != nullptr ? scanned : 0;
         work.extraBitScores = extra;
         work.gateRejections = rejected;
-        work.scoreBytes = (multiBit ? extra : scanned) * (int64_t)ivf.code_size;
+        int64_t scoredCodes = work.pqScores + (multiBit ? extra : work.oneBitScores);
+        work.scoreBytes = scoredCodes * (int64_t)ivf.code_size;
         return work;
       }
     };
@@ -3603,23 +3556,14 @@ private:
   // Query-owned rank domain. Original cardinality survives pooled clears;
   // remaining also subtracts pending seen-hash entries before their first
   // fold. Both counts are exact once the domain is mapped, even for multi.
-  // Group mode logs pooled clears so reopen() restores the pre-pooling
-  // domain in O(pooled) instead of folding the domain again.
   struct RankEligibility {
     std::pmr::vector<uint8_t> owned;
-    std::pmr::vector<int64_t> cleared;
     std::span<const uint8_t> bits;
     int64_t original = -1, remaining = -1;
-    bool logClears = false;
 
-    explicit RankEligibility(std::pmr::memory_resource* resource) : owned(resource), cleared(resource) {}
+    explicit RankEligibility(std::pmr::memory_resource* resource) : owned(resource) {}
 
-    void reopen() {
-      assert(logClears);
-      for (int64_t rank : cleared) owned[(size_t)(rank >> 3)] |= (uint8_t)(1u << (rank & 7));
-      cleared.clear();
-      remaining = original;
-    }
+    void reset() { owned.clear(); bits = {}; original = remaining = -1; }
 
     bool clear(int64_t rank, int64_t numVectors, VectorSearchWork& work) {
       if (owned.empty()) {
@@ -3633,7 +3577,6 @@ private:
       bool fresh = (byte & mask) != 0;
       byte &= (uint8_t)~mask;
       remaining -= fresh;
-      if (fresh && logClears) cleared.push_back(rank);
       return fresh;
     }
   };
@@ -3753,12 +3696,8 @@ private:
   /// their scan still checks the live domain. Exact without deletes and for
   /// dense single-valued columns; sparse and multi-valued counts may be high.
   static int64_t liveVectorUpperBound(IndexReader::Segment& segment,
-                                      VectorReader& vr, std::string_view field) {
+                                      VectorReader& vr) {
     if (!segment.hasDeletes()) return vr.numVectors();
-    // An earlier IVF search's rank view is exact, so planning agrees with execution.
-    if (auto* live = segment.liveDocs()) {
-      if (int64_t exact = live->builtRankLiveVectors(field); exact >= 0) return exact;
-    }
     if (!vr.multiValued()) {
       // Each live doc holds at most one vector.
       return std::min<int64_t>(vr.numVectors(), segment.numLive());
