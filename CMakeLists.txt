@@ -36,7 +36,7 @@ if(CMAKE_HOST_APPLE)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "${LUXIR_MACOS_DEPLOYMENT_TARGET}" CACHE STRING "macOS baseline" FORCE)
 endif()
 
-project(Luxir VERSION 0.2.0)
+project(Luxir VERSION 0.5.0)
 # Marks builds that are not a release. Empty on a release branch.
 set(LUXIR_VERSION_SUFFIX "-dev")
 # The reported version. Cached so packaging can read it.
