@@ -27,12 +27,15 @@ using Mode = DeclaredReads::Lookup::Mode;
 
 // A lookup the walk found: the field, how it looks up, the term it seeks
 // (TERM), the prefix it scans (SCAN, empty when unknown) or the lower bound
-// of a term range (BLOCK), and whether the query reads the term's positions.
+// of a term range (BLOCK), whether the query reads the term's positions, and
+// whether its weight plans its postings (a term of match, phrase or
+// multi_match, which parse to term, phrase and combined-field queries).
 struct Found {
   std::string_view field;
   Mode mode;
   std::string term;
   bool positions = false;
+  bool planned = false;
 };
 
 // Walks the term-level queries of a request for the lookups parsing makes:
@@ -51,6 +54,12 @@ class TermWalk {
   void phrase(size_t first) {
     if (out.size() - first < 2) return;
     for (size_t i = first; i < out.size(); ++i) out[i].positions = true;
+  }
+
+  // The terms found since `first` are looked up by weights that plan their
+  // postings (PlannedRead::Kind::POSTINGS).
+  void planned(size_t first) {
+    for (size_t i = first; i < out.size(); ++i) out[i].planned = true;
   }
 
   // `analyzer` is the query's analyzer option: TEXT input is analyzed with it,
@@ -144,8 +153,10 @@ class TermWalk {
   }
 
   void visit(const api::Match& q) {
+    size_t first = out.size();
     if (auto value = text(q.val ? &*q.val : nullptr)) terms(q.field, *value, q.analyzer);
     else lookup(q.field, Mode::ROUTE);
+    planned(first);
   }
   void visit(const api::PhraseQuery& q) {
     size_t first = out.size();
@@ -153,12 +164,14 @@ class TermWalk {
     for (auto word : q.words) terms(q.field, word, q.analyzer);
     for (auto term : q.terms) analyzed(q.field, term);
     phrase(first);
+    planned(first);
   }
   void visit(const api::MultiMatchQuery& q) {
     for (const auto& weighted : q.fields) {
       size_t first = out.size();
       if (!q.text.empty()) terms(weighted.field, q.text);
       if (q.phrase) phrase(first);  // a phrase on TEXT fields, a match on others
+      planned(first);
     }
   }
   // String values are terms the parser folds and fits as a match does (a
@@ -334,6 +347,7 @@ DeclaredReads::DeclaredReads(IndexReader& reader, const Schema& schema, const ap
                          .mode = lookup.mode,
                          .term = lookup.term,
                          .positions = lookup.positions,
+                         .planned = lookup.planned,
                          .field = present.name()});
     }
   }
@@ -444,13 +458,22 @@ void DeclaredReads::advance(Lookup& lookup, Round& round) {
     case Round::Added::DROPPED: lookup.done = true; return;
     case Round::Added::HELD: break;
   }
-  if (lookup.mode == Mode::BLOCK) {
-    lookup.done = true;  // a range's postings are its scan's, read on demand
+  lookup.done = true;
+  if (lookup.mode == Mode::BLOCK) return;  // a range's postings are its scan's, read on demand
+  // A weight that plans its postings declares them after planning, where its
+  // root can match; see next().
+  if (lookup.planned) {
+    lookup.awaitsPlan = true;
     return;
   }
-  // Round 3: the postings of a term the segment holds, and its positions
-  // when the query reads them.
-  lookup.done = true;
+  // Round 3: the postings of a term the segment holds.
+  declarePostings(lookup, round);
+}
+
+// The postings of the lookup's term where the segment holds it, and its
+// positions when the query reads them.
+void DeclaredReads::declarePostings(Lookup& lookup, Round& round) {
+  auto& segment = *lookup.segment;
   if (!lookup.terms->probe(lookup.term)) return;
   lookup.terms->postingsParts([&](field_parts::Slice part) { round.add(segment, part, ReadClass::DATA); });
   if (lookup.positions) round.add(segment, lookup.terms->positionsPart(), ReadClass::DATA);
@@ -471,6 +494,13 @@ void DeclaredReads::declarePlanned(const PlannedRead& read, Round& round) {
           round.add(segments[i], record->docsBitmap(), ReadClass::DATA);
         }
         break;
+      case PlannedRead::Kind::POSTINGS: {
+        // Exactly what a docs enum over the state acquires.
+        const auto* state = read.term->postingsStates[i];
+        round.add(segments[i], state->docsPart(), ReadClass::DATA);
+        if (read.positions) round.add(segments[i], state->positionsPart, ReadClass::DATA);
+        break;
+      }
     }
   }
 }
@@ -526,7 +556,24 @@ bool DeclaredReads::next(AcquireRound& acquire) {
       }
     }
   } else {
-    for (const auto& read : registered.take()) declarePlanned(read, round);
+    std::set<std::pair<std::string_view, std::string_view>> planned;
+    for (const auto& read : registered.take()) {
+      declarePlanned(read, round);
+      if (read.kind == PlannedRead::Kind::POSTINGS && read.view == &reader) {
+        planned.emplace(read.field->segInfos.name(), read.text);
+      }
+    }
+    // A term left to planning that no weight planned (its query parsed to
+    // another kind) has its postings declared here, where it is found. A
+    // term any weight planned counts as covered in every segment: each
+    // registration declares its own segments, and a consumer that registers
+    // nothing (a weight built after this round) reads on demand, which costs
+    // acquires but never changes results.
+    for (auto& lookup : lookups) {
+      if (!lookup.awaitsPlan) continue;
+      lookup.awaitsPlan = false;
+      if (!planned.contains({lookup.field, lookup.term})) declarePostings(lookup, round);
+    }
   }
   bool issued = issueLive(live, acquire);
   for (auto& [segment, parts] : round.segments) {

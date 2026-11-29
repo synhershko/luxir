@@ -34,12 +34,16 @@ namespace api { struct SearchRequest; }
 ///     at most field_parts::WHOLE_READ_BYTES, or one a multi-term query
 ///     scans) goes in this round too.
 ///  2. The term block each lookup lands in.
-///  3. The postings of the terms found: their docs, and the positions of
-///     the terms a phrase reads (only each term's own range, see
-///     TermsEnum::positionsPart()).
-///  4. After planning: what the weights registered (PlannedRead), such as
-///     the norms of a scored field in the segments holding its term, except
-///     where the root being built proves no match (its pruning mask).
+///  3. The postings of the terms found by queries whose weights do not plan
+///     them (any_of): their docs.
+///  4. After planning: what the weights registered (PlannedRead): the
+///     postings of their terms (docs, and the positions of the terms a
+///     phrase reads, only each term's own range, see
+///     TermsEnum::positionsPart()) and the norms of a scored field, in the
+///     segments holding the term, except where the root being built proves
+///     no match (its pruning mask). A term of a match, phrase or
+///     multi_match that no weight planned has its postings declared here
+///     too.
 ///
 /// A round declares only parts the segment does not hold, so a part held
 /// already, or declared whole in an earlier round, merges rounds: a small
@@ -67,6 +71,8 @@ public:
     TermsEnum* terms = nullptr;  // built once the routing data is held
     bool many = false;  // one of many lookups on the field: holds it whole, as TermsEnum does
     bool positions = false;  // the query reads the term's positions (a phrase)
+    bool planned = false;  // its weight plans its postings: declared after planning
+    bool awaitsPlan = false;  // its block is held and its postings wait for planning
     bool done = false;
     std::string_view field;  // the physical field name
   };
@@ -87,6 +93,7 @@ private:
 
   struct Round;
   void advance(Lookup& lookup, Round& round);
+  void declarePostings(Lookup& lookup, Round& round);
   void declarePlanned(const PlannedRead& read, Round& round);
   void countMany();
   // Acquires the membership overlays' probes for the TERM lookups; false when
