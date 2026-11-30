@@ -749,6 +749,10 @@ private:
   // failed) joins msg.patchedDocs to be reindexed instead.
   void writeSourcePatches(UpdateMessage& msg, const Schema& schema, std::vector<SourceOnlyPatch>& patches);
   void speculatePatchesOf(UpdateMessage& msg);  // speculatePatches without its catch
+  // PPROF temporary instrumentation (commit stage is serial)
+  std::chrono::steady_clock::time_point ppT1{}, ppT2{}, ppT3{};
+  uint64_t ppSpecHits = 0;
+  std::string ppSo;
   // Submits the follow-up message for msg.patchedDocs. False when it could not.
   bool submitPatchApply(UpdateMessage& msg);
 

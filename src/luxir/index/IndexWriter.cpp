@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <format>
 #include <typeinfo>
 
 #include <boost/unordered/unordered_flat_set.hpp>
@@ -837,7 +838,10 @@ void IndexWriter::writeSourcePatches(UpdateMessage& msg, const Schema& schema, s
         while (end < order.size() && patches[order[end]].seg == seg) end++;
         auto mapName = Postings::getSourceMapFileName(Postings::segmentKey(seg->segId, seg->creatorEpoch), seg->sourceGen);
         try {
+          auto ppA = std::chrono::steady_clock::now();
           auto map = SourceMap::read(dir, mapName, seg->maxDoc);
+          auto ppB = std::chrono::steady_clock::now();
+          ppSo += std::format("read={:.1f}ms runs={} files={} ", std::chrono::duration<double, std::milli>(ppB - ppA).count(), map.runs.size(), map.files.size());
           uint32_t fileIndex = map.fileIndex(ref);
           std::vector<SourceReplacement> replaced;
           replaced.reserve(end - k);
@@ -875,6 +879,8 @@ void IndexWriter::writeSourcePatches(UpdateMessage& msg, const Schema& schema, s
               }
             }
             std::ranges::sort(at, [](const At& a, const At& b) { return std::pair(a.file, a.ordinal) < std::pair(b.file, b.ordinal); });
+            auto ppF = std::chrono::steady_clock::now();
+            struct PPLog { std::string& so; std::chrono::steady_clock::time_point t; size_t n; ~PPLog() { so += std::format("fold={}docs/{:.1f}ms ", n, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count()); } } ppLog{ppSo, ppF, at.size()};
             SourceReader reader(dir, mapName, seg->maxDoc, seg->segmentFiles());
             SourceReader::Cursor cursor;
             foldedBytes.reserve(at.size() * 2);
@@ -919,7 +925,9 @@ void IndexWriter::writeSourcePatches(UpdateMessage& msg, const Schema& schema, s
       if (!groups.empty()) {
         FileDescriptor descriptor;
         created.push_back(name);
+        auto ppW = std::chrono::steady_clock::now();
         writer.flush(dir, name, descriptor);
+        ppSo += std::format("flush={:.1f}ms/{}B ", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ppW).count(), descriptor.size);
         file = descriptor;
         for (auto& group : groups) {
           auto named = std::ranges::find(group.map.files, name, &SourceFileRef::name);
@@ -930,7 +938,9 @@ void IndexWriter::writeSourcePatches(UpdateMessage& msg, const Schema& schema, s
               Postings::getSourceMapFileName(Postings::segmentKey(group.seg->segId, group.seg->creatorEpoch), gen);
           std::vector<FileDescriptor> descriptors;
           created.push_back(mapName);
+          auto ppM = std::chrono::steady_clock::now();
           group.map.write(dir, mapName, nullptr, &descriptors);
+          ppSo += std::format("mapw={:.1f}ms/{}B ", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ppM).count(), descriptors.front().size);
           std::vector<std::string> files;
           for (const auto& listed : group.map.files) files.push_back(listed.name);
           staged.push_back({group.seg, gen, descriptors.front(), std::move(files)});
@@ -1271,6 +1281,7 @@ void IndexWriter::resolvePatches(UpdateMessage& msg, DeleteApplication& app) {
           bool same = candidate.hasBase == (baseSeg != nullptr)
                       && (!baseSeg || (candidate.birth == baseBirth && candidate.version == baseVersion));
           if (same) speculation = &candidate;
+          if (same) ppSpecHits++;
         }
       }
       if (baseSeg && !superseded && !fromUnpublished && !speculation) {
@@ -2948,11 +2959,14 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
   // We check for that after we finish applying deletes.
   INDEX_DEBUG("finishCommitBody: msg={} applying deletes to {} of {} segments.", (void*)&msg,
               app.targets.size(), app.segs.size());
+  auto ppT0 = std::chrono::steady_clock::now();
+  ppSo.clear();
   applyDeletes(app);
   reconcileDeletes(app);
   // Every update through this commit's version is applied above, so each
   // patched id's newest document is now known.
   if (!msg.publishOnly && !msg.patches.empty()) {
+    ppT1 = std::chrono::steady_clock::now();
     resolvePatches(msg, app);
     Signal::emit("patchesResolved", &msg);
   }
@@ -3032,13 +3046,27 @@ bool IndexWriter::finishCommitBody(UpdateMessage& msg) {
   // I/O outside publicationMutex so schema updates can publish independently.
   Signal::emit("commitDataSync", this);
   if (!filesToSync.empty()) {
+    ppT2 = std::chrono::steady_clock::now();
     dir.sync(filesToSync);
+    ppT3 = std::chrono::steady_clock::now();
   }
   // Only manifest assembly and publication serialize with schema changes.
   // The schema may have advanced while these segments/overlays were built.
   std::unique_lock publicationLock(publicationMutex);
   CommitId result{incarnation, 0};
   writeIndexInfoFile(segsToKeep, *msg.commitInfo, auxIndexInfos);
+  {
+    auto ppT4 = std::chrono::steady_clock::now();
+    auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    if (ms(ppT0, ppT4) > 20 && (!msg.patches.empty() || dynamic_cast<PatchApplyMessage*>(&msg))) {
+      LOG_INFO("PPROF commit patches={} spec={} apply={} files={} deletes={:.1f} resolve={:.1f} presync={:.1f} sync={:.1f} manifest={:.1f} total={:.1f} so[{}]",
+               msg.patches.size(), ppSpecHits, dynamic_cast<PatchApplyMessage*>(&msg) != nullptr, filesToSync.size(),
+               ms(ppT0, ppT1 == decltype(ppT1){} ? ppT0 : ppT1), ppT1 == decltype(ppT1){} ? 0.0 : ms(ppT1, ppT2 == decltype(ppT2){} ? ppT4 : ppT2),
+               0.0, ppT3 == decltype(ppT3){} ? 0.0 : ms(ppT2, ppT3), ms(ppT3 == decltype(ppT3){} ? ppT0 : ppT3, ppT4), ms(ppT0, ppT4), ppSo);
+    }
+    ppT1 = ppT2 = ppT3 = {};
+    ppSpecHits = 0;
+  }
   for (auto* seg : segsToKeep) seg->unsyncedFiles.clear();
   result.index_gen = indexGen;
   msg.resultingCommit = std::move(result);
