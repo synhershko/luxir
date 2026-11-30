@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+
+#include <set>
 #include "luxir/util/Metrics.h"
 
 #include <atomic>
@@ -114,8 +116,23 @@ public:
     // when no segment of the next snapshot lists it (the commit's set
     // difference), and one a never-committed segment held is retired when that
     // segment dies without passing it on (unreferencedSharedFilesLocked). Set
-    // once, when the segment is flushed, loaded or merged, and never changed after.
+    // when the segment is flushed, loaded or merged; after that only a
+    // source-only patch adds to it (patchedSourceFiles), under indexMutex.
     std::vector<FileDescriptor> sharedFiles;
+
+    // What source-only patches (IndexWriter::writeSourcePatches) changed after
+    // the segment was registered, which baseFiles, being immutable, does not
+    // show: the map that replaces the one in baseFiles and the source files
+    // holding the patched records. Written by the commit thread under
+    // indexMutex, never for a segment a merge is reading; listed in the
+    // manifest with baseFiles (segmentFiles()), where a reopen finds them.
+    std::optional<FileDescriptor> patchedSourceMap;
+    std::vector<FileDescriptor> patchedSourceFiles;
+    bool sourceVersions = false;  // the source map records patched versions (SourceMap::versions)
+    // Maps a later patch replaced and patch files no map names any more,
+    // retired once no snapshot or segment lists them
+    // (collectObsoleteSourceFilesLocked). indexMutex.
+    std::vector<std::string> obsoleteSourceFiles;
 
     // Segment-local aux overlays recorded in SegmentInfo.overlays.  Vector
     // ANN entries are carried by segment liveness; coreGen does not
@@ -166,6 +183,10 @@ public:
       if (mergeRows == maxDoc) return liveDocs;
       return (int64_t)mergeRows * liveDocs / maxDoc;
     }
+
+    // The segment's files as the manifest lists them, the live docs file
+    // excepted: baseFiles with the patched source map and files.
+    std::vector<FileDescriptor> segmentFiles() const;
 
     // Friendly name for logs that matches the segment filenames.
     std::string name() const {
@@ -321,6 +342,9 @@ public:
   // increment needs no lock.  Relaxed atomic solely so stats() can read it while
   // an update is in flight without a formal data race.
   std::atomic<uint64_t> updateNumber = 0;
+  // How far a writer reopening an index advances its update versions past the
+  // manifest's (see the constructor).
+  static constexpr uint64_t VERSION_CLAIM_GAP = (uint64_t)1 << 32;
 
   // Next session-local tag for updateSequencerNode.
   uint64_t updateOrdinal = 0;
@@ -394,6 +418,25 @@ public:
   // Smallest minDocVersion over busy, idle and flushing inverters: lowered at
   // release, recomputed when the inverter holding it leaves. indexMutex.
   uint64_t minInverterDocVersion = UINT64_MAX;
+  // Update versions of messages whose patches are not yet indexed and
+  // published. Each holds delete packets newer than it from retiring: a patch
+  // indexes its document later, under its own version, and a newer overwrite or
+  // delete of that id must still reach it. indexMutex.
+  std::multiset<uint64_t> pinnedPatchVersions;
+  // Documents a commit produced from patches that are not yet published, by
+  // id: the newest state of the id for a later message's patches, which a
+  // commit can resolve before the earlier follow-up indexes its documents.
+  // indexMutex.
+  struct UnpublishedPatch {
+    const UpdateMessage* owner = nullptr;
+    uint64_t version = 0;
+    std::optional<std::string> body;  // nullopt: deleted
+  };
+  boost::unordered_flat_map<std::string, UnpublishedPatch> unpublishedPatches;
+  void forgetUnpublishedPatches(const UpdateMessage& msg);
+  uint64_t patchPinFloorLocked() const {
+    return pinnedPatchVersions.empty() ? UINT64_MAX : *pinnedPatchVersions.begin();
+  }
   // Version of the newest commit to complete, published or not. Commits
   // complete in version order: startUpdateNode is serial and assigns versions
   // and ordinals together, and initiateCommit assigns commitNum in ordinal
@@ -674,6 +717,40 @@ private:
     void done(IndexWriter& iw) override;
   };
 
+  // Indexes the documents a commit produced from a message's patches, under
+  // that message's update version, and commits them. Completes the message.
+  class PatchApplyMessage final : public UpdateMessage {
+  public:
+    UpdateMessage* origMessage = nullptr;
+
+    void handle(IndexWriter& iw) override;
+    void done(IndexWriter& iw) override;
+  };
+  void pinPatches(UpdateMessage& msg);
+  void unpinPatches(UpdateMessage& msg);
+  // Resolves msg's patches against the application's segments (after its
+  // deletes): fills msg.patchOutcomes and msg.patchedDocs.
+  void resolvePatches(UpdateMessage& msg, DeleteApplication& app);
+  // Moves seg's obsolete source files that neither the published snapshot nor
+  // any segment lists into `names`. Call with indexMutex held.
+  void collectObsoleteSourceFilesLocked(SegInfo& seg, const boost::unordered_flat_set<std::string_view>& listed,
+                                        std::vector<std::string>& names);
+  // A patched document that changed only source-only fields: its new record
+  // replaces the old one in the segment's source map, without reindexing.
+  struct SourceOnlyPatch {
+    SegInfo* seg = nullptr;
+    int32_t doc = -1;
+    std::string recordId;  // the base record's id
+    UpdateMessage::PatchedDoc patched;
+  };
+  // Writes the records of `patches` to one new source file and gives each
+  // segment holding one a new map generation, published by msg's commit.
+  // A patch it cannot write that way (its segment is being merged, or a write
+  // failed) joins msg.patchedDocs to be reindexed instead.
+  void writeSourcePatches(UpdateMessage& msg, const Schema& schema, std::vector<SourceOnlyPatch>& patches);
+  // Submits the follow-up message for msg.patchedDocs. False when it could not.
+  bool submitPatchApply(UpdateMessage& msg);
+
   class MergeCommitMessage final : public UpdateMessage {
   public:
     MergeMessage* origMessage = nullptr;
@@ -693,7 +770,8 @@ private:
     // dense for the sequencer nodes. Merge continuations belong to already
     // admitted work, including automatic merges whose commits also flush.
     if (failed.load(std::memory_order_acquire) || (closed.load(std::memory_order_relaxed)
-        && dynamic_cast<MergeCommitMessage*>(&msg) == nullptr)) {
+        && dynamic_cast<MergeCommitMessage*>(&msg) == nullptr
+        && dynamic_cast<PatchApplyMessage*>(&msg) == nullptr)) {
       throw IndexWriterClosedError("index writer is closed");
     }
     msg.schema = lastSnapshot.load()->schema;
@@ -729,6 +807,8 @@ private:
   void processUpdateBody(UpdateMessage& msg) {
     INDEX_DEBUG("processUpdateBody: msg={}", (void*)&msg);
     try {
+      // Before the message completes, so the delete frontier cannot pass it.
+      if (!msg.patches.empty()) pinPatches(msg);
       msg.handle(*this);
     } catch (std::exception& e) {
       // setException logs the failure at the level its classification deserves.
@@ -765,6 +845,7 @@ private:
     }
 
     if (doneWithMessage) {
+      unpinPatches(msg);
       try {
         msg.done(*this);
       } catch (const std::exception& e) {

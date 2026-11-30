@@ -32,7 +32,7 @@ enum class MetricCounter {
   // Storage I/O of searches (IoCounters), added when each search ends.
   SEARCH_IO_ACQUIRES, SEARCH_IO_ACQUIRED_BYTES, SEARCH_IO_REQUESTS, SEARCH_IO_ROUNDS, SEARCH_IO_FETCHED_BYTES,
   SEARCH_IO_ACQUIRE_BATCHES, SEARCH_IO_ACQUIRE_ROUNDS,
-  COUNT
+  PATCHES_WRITTEN, PATCHES_UNCHANGED, PATCHES_FAILED, PATCHES_SOURCE_ONLY, COUNT
 };
 enum class MetricTransportCounter { RECEIVED_BYTES, SENT_BYTES, STREAM_PAUSES, COUNT };
 // HTTP connection limits: connections refused past server.http.max-connections,
