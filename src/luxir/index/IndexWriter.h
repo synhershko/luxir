@@ -899,6 +899,9 @@ private:
   // indexMutex.
   uint64_t reclaimMerges = 0;
   boost::unordered_flat_set<uint64_t> reclaimFailedSegIds;
+  // Sources of a policy merge that failed with its sources unchanged
+  // (_selectPolicyMergeLocked). Protected by indexMutex.
+  boost::unordered_flat_set<uint64_t> policyFailedSegIds;
   // Answers MergeSegmentSummary from the root row space of the segment's core.
   class PolicySegmentSummary;
   // Caller must hold indexMutex. Never throws: a policy that cannot be built
@@ -918,10 +921,12 @@ private:
   std::vector<SegInfo*> _selectReclaimMergeLocked();
   // Asks the policy over the live segments (segId order) and maps its merge
   // back to segments that can merge (live, not empty, not merging): the first
-  // spec naming `triggerSegId`, or the first spec when that is 0. A flush
-  // starts only merges its segment takes part in, so a due merge that failed
-  // (say, over incompatible field types) is not retried on every flush.
-  // Caller must hold indexMutex.
+  // spec naming `triggerSegId`, or the first spec when that is 0. When no due
+  // merge names the flushed segment, the first one none of whose segments a
+  // failed policy merge had: deletes lower a segment's live-row level, and no
+  // flush may ever land on that level again. So a due merge that failed (say,
+  // over incompatible field types) is retried only by a flush it takes part
+  // in, and other due merges still run. Caller must hold indexMutex.
   std::vector<SegInfo*> _selectPolicyMergeLocked(uint64_t triggerSegId);
   // Submits a merge when the policy has one due (see above) and none is
   // outstanding; true when a merge message was submitted. Caller must hold

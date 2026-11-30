@@ -167,6 +167,21 @@ TEST_F(MergeLimitsTest, mostlyDeletedLargeSegmentRejoinsMerges) {
   EXPECT_EQ(2, stats[0].liveDocs);
 }
 
+// Deletes move segments down to a live-row level no flush lands on: the next
+// flush still starts the merge that level has due.
+TEST_F(MergeLimitsTest, levelLoweredByDeletesMergesOnAnotherLevelsFlush) {
+  CollectionHelper helper("merge_limits_lowered");
+  setMergePolicy(helper, R"({"params":{"merge_factor":3},"deletes_pct_allowed":100})");
+  // 9 docs are level 2 at merge_factor 3; with one deleted, 8 are level 1.
+  addSegments(helper, "a", 2, 9);
+  deleteIds(helper, {"a0_0", "a1_0"});
+  addSegment(helper, "b", 9);
+  deleteIds(helper, {"b0"});
+  ASSERT_EQ((std::vector<int32_t>{8, 8, 8}), liveDocs(helper));
+  addSegment(helper, "c", 9);
+  EXPECT_EQ((std::vector<int32_t>{9, 24}), liveDocs(helper));
+}
+
 // A tiered level whose live size reaches a cap merges without waiting for
 // merge_factor segments.
 TEST_F(MergeLimitsTest, capFillMergesNearTerminalSegments) {

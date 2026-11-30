@@ -1582,6 +1582,11 @@ std::vector<SegInfo*> IndexWriter::_selectPolicyMergeLocked(uint64_t triggerSegI
   auto chosen = std::ranges::find_if(merges, [&](const MergeSpec& spec) {
     return triggerSegId == 0 || std::ranges::contains(spec, triggerSegId);
   });
+  if (chosen == merges.end()) {
+    chosen = std::ranges::find_if(merges, [&](const MergeSpec& spec) {
+      return std::ranges::none_of(spec, [&](uint64_t segId) { return policyFailedSegIds.contains(segId); });
+    });
+  }
   if (chosen == merges.end()) return selected;
   for (uint64_t segId : *chosen) {
     auto it = std::ranges::lower_bound(live, segId, {}, &SegInfo::segId);
@@ -4988,10 +4993,11 @@ bool IndexWriter::mergeSegmentsBody(MergeMessage& msg) {
       "Merge failed and was contained: sources=[{}] outputSegId={} outputPublished={} phase={} exceptionType={} message={}",
       sourceSegIdsString(), outputSegId, outputPublished, failure.phase,
       failure.exceptionType, failure.message);
-    if (msg.reclaim && !outputPublished) {
-      // Its sources are unchanged: reclaiming them again would fail the same way.
+    if (!clientOrigin && !outputPublished) {
+      // Its sources are unchanged: merging them again would fail the same way.
       const std::lock_guard<std::mutex> lock(indexMutex);
-      reclaimFailedSegIds.insert(sourceSegIds.begin(), sourceSegIds.end());
+      auto& failedSegIds = msg.reclaim ? reclaimFailedSegIds : policyFailedSegIds;
+      failedSegIds.insert(sourceSegIds.begin(), sourceSegIds.end());
     }
     if (clientOrigin) {
       std::string detail = "merge failed during ";
