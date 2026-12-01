@@ -1276,7 +1276,7 @@ void IndexWriter::resolvePatches(UpdateMessage& msg, DeleteApplication& app) {
         }
       }
       if (speculated && !superseded && !fromUnpublished) {
-        if (auto it = msg.patchSpeculations.find(id); it != msg.patchSpeculations.end()) {
+        if (auto it = msg.patchSpeculations.find(std::string(id)); it != msg.patchSpeculations.end()) {
           auto& candidate = it->second;
           bool same = candidate.hasBase == (baseSeg != nullptr)
                       && (!baseSeg || (candidate.birth == baseBirth && candidate.version == baseVersion));
