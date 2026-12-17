@@ -90,6 +90,9 @@ private:
   struct NumericArrayLocal;
   struct ValueIntervals;
   struct DeleteNumeric { void operator()(NumericState* state) const noexcept; };
+  struct BytesRun;
+  struct BytesState;
+  struct DeleteBytes { void operator()(BytesState* state) const noexcept; };
 
   SearchRequest& req;
   RequestMemResource scratch; // Charges lookup spills and reusable stored decode buffers.
@@ -99,10 +102,14 @@ private:
   std::unique_ptr<NumericState, DeleteNumeric> numeric; // Created on the first deferred numeric run.
   std::unique_ptr<OrdinalArrayState, DeleteOrdinalArrays> ordinalArrays; // Allocated on the first array handoff.
   std::unique_ptr<OrdinalState> ordinals; // Created on the first ordinal miss.
+  std::unique_ptr<BytesState, DeleteBytes> bytes; // Created on the first bytes column run.
   std::atomic<bool> deferred = false; // Lets a page whose lookups were all resident skip the lock.
 
   void resolveSpills();
   void resolveNumeric();
+  void resolveBytes();
+  template<class Rank, class Run>
+  void readEnds(std::span<Run> runs);
 public:
   struct RankedRow {
     uint32_t row;
@@ -301,6 +308,26 @@ public:
   OrdinalSource ordinalSource(PostingsReader& reader, const DecodedFieldRecord& field, size_t rows) {
     return OrdinalSource(*this, reader, field, rows);
   }
+  struct BytesOutput {
+    std::shared_ptr<const void> state; // Owns the response destinations.
+    void (*write)(const void*, uint32_t row, std::string_view value, int64_t index, int64_t count);
+  };
+  // The values of a bytes column for `rows`, read by resolve(). `writer` gets
+  // (row, value, index within the doc, the doc's value count), in order.
+  template<class Writer>
+  void loadBytes(PostingsReader& reader, const DecodedFieldRecord& field, std::span<const uint32_t> rows,
+                 std::span<const segdoc> docs, Writer writer) {
+    auto state = std::allocate_shared<Writer>(std::pmr::polymorphic_allocator<Writer>(&scratch), std::move(writer));
+    enqueueBytes(reader, field, rows, docs, {std::move(state),
+        [](const void* writer, uint32_t row, std::string_view value, int64_t index, int64_t count) {
+          (*static_cast<const Writer*>(writer))(row, value, index, count);
+        }});
+  }
+private:
+  void enqueueBytes(PostingsReader& reader, const DecodedFieldRecord& field, std::span<const uint32_t> rows,
+                    std::span<const segdoc> docs, BytesOutput output);
+public:
+
   struct OrdinalOutput {
     std::span<std::string_view> single;
     std::span<api::ArrStr> multiple;
@@ -348,6 +375,7 @@ public:
   // Reads what the loaders deferred. A page whose lookups were all resident pays one load.
   void resolve() {
     if (numeric) resolveNumeric();
+    if (bytes) resolveBytes();
     if (deferred.load(std::memory_order_acquire)) resolveSpills();
     checkCancelled();
   }

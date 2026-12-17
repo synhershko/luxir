@@ -776,7 +776,8 @@ inline void fillVectorF32(luxir::api::Vector& vec, std::string_view bytes, Vecto
 inline void loadVectorColForSegmentSingle(SearchRequest& req, IndexReader& reader, const DecodedFieldRecord* info,
                                           std::span<RowIndex> idxSpan,
                                           std::span<const segdoc> segDocs,
-                                          std::span<luxir::api::Vector> target, std::pmr::memory_resource& mr)
+                                          std::span<luxir::api::Vector> target, std::pmr::memory_resource& mr,
+                                          RetrievalBatch* retrieval)
 {
   auto sortedSegDocs = idxSpan | std::views::transform([&segDocs](auto idx) { return segDocs[idx]; });
   auto segNum = sortedSegDocs[0].segment();
@@ -793,13 +794,21 @@ inline void loadVectorColForSegmentSingle(SearchRequest& req, IndexReader& reade
     unused(doc);
     fillVectorF32(target[idxSpan[idx]], bytes, encoding, mr);
   };
+  if (retrieval && postingsReader.core().isCached(bytes->values)) {
+    retrieval->loadBytes(postingsReader, *info, idxSpan, segDocs,
+        [target, encoding, &mr](uint32_t row, std::string_view value, int64_t, int64_t) {
+          fillVectorF32(target[row], value, encoding, mr);
+        });
+    return;
+  }
   StrColReader::getValues(poolGuard.pool(), postingsReader, *info, sortedDocs, valHandler);
 }
 
 inline void loadVectorColForSegmentMulti(SearchRequest& req, IndexReader& reader, const DecodedFieldRecord* info,
                                          std::span<RowIndex> idxSpan,
                                          std::span<const segdoc> segDocs,
-                                         std::span<luxir::api::ArrVector> target, std::pmr::memory_resource& mr)
+                                         std::span<luxir::api::ArrVector> target, std::pmr::memory_resource& mr,
+                                          RetrievalBatch* retrieval)
 {
   auto sortedSegDocs = idxSpan | std::views::transform([&segDocs](auto idx) { return segDocs[idx]; });
   auto segNum = sortedSegDocs[0].segment();
@@ -821,6 +830,15 @@ inline void loadVectorColForSegmentMulti(SearchRequest& req, IndexReader& reader
     if (valIdx == 0) build::allocArray(outer.v, numValues, mr);
     fillVectorF32(const_cast<luxir::api::Vector*>(outer.v.data())[valIdx], bytes, encoding, mr);
   };
+  if (retrieval && postingsReader.core().isCached(bytes->values)) {
+    retrieval->loadBytes(postingsReader, *info, idxSpan, segDocs,
+        [target, encoding, &mr](uint32_t row, std::string_view value, int64_t index, int64_t count) {
+          luxir::api::ArrVector& outer = target[row];
+          if (index == 0) build::allocArray(outer.v, count, mr);
+          fillVectorF32(const_cast<luxir::api::Vector*>(outer.v.data())[index], value, encoding, mr);
+        });
+    return;
+  }
   StrColReader::getMultiValues(poolGuard.pool(), postingsReader, *info, sortedDocs, valHandler);
 }
 
@@ -833,7 +851,7 @@ inline void loadVectorColForSegmentMulti(SearchRequest& req, IndexReader& reader
 inline void loadVectorCol(SearchRequest& req, IndexReader& reader, IndexReader::FieldSegments infos, FieldType& fieldType,
                           std::span<const segdoc> segDocs, SegmentRuns runs,
                           luxir::api::Column& fieldCol,
-                          FieldLoaders* loaders, std::pmr::memory_resource& mr)
+                          FieldLoaders* loaders, std::pmr::memory_resource& mr, RetrievalBatch* retrieval)
 {
   auto columnSize = segDocs.size();
   if (columnSize == 0) return;
@@ -842,15 +860,17 @@ inline void loadVectorCol(SearchRequest& req, IndexReader& reader, IndexReader::
     auto& vecCol = fieldCol.kind.emplace<luxir::api::ColVector>();
     std::span<luxir::api::Vector> target(build::allocArray(vecCol.v, columnSize, mr), columnSize);
 
-    addFieldLoader(loaders, runs, [&req, &reader, infos, segDocs, target, &mr](std::span<RowIndex> idxSpan) {
-      loadVectorColForSegmentSingle(req, reader, infos.at(segDocs[idxSpan[0]].segment()), idxSpan, segDocs, target, mr);
+    addFieldLoader(loaders, runs, [&req, &reader, infos, segDocs, target, &mr, retrieval](std::span<RowIndex> idxSpan) {
+      loadVectorColForSegmentSingle(req, reader, infos.at(segDocs[idxSpan[0]].segment()), idxSpan, segDocs, target, mr,
+                                   retrieval);
     });
   } else {
     auto& arrVecCol = fieldCol.kind.emplace<luxir::api::MultiVector>();
     std::span<luxir::api::ArrVector> target(build::allocArray(arrVecCol.v, columnSize, mr), columnSize);
 
-    addFieldLoader(loaders, runs, [&req, &reader, infos, segDocs, target, &mr](std::span<RowIndex> idxSpan) {
-      loadVectorColForSegmentMulti(req, reader, infos.at(segDocs[idxSpan[0]].segment()), idxSpan, segDocs, target, mr);
+    addFieldLoader(loaders, runs, [&req, &reader, infos, segDocs, target, &mr, retrieval](std::span<RowIndex> idxSpan) {
+      loadVectorColForSegmentMulti(req, reader, infos.at(segDocs[idxSpan[0]].segment()), idxSpan, segDocs, target, mr,
+                                   retrieval);
     });
   }
 }
@@ -1540,7 +1560,8 @@ void loadDocuments(SearchResponse& response, IndexReader& reader,
       }
       case FieldType::Storage::VECTOR: {
         if (columnSize != 0) {
-          loadVectorCol(req, sourceReader, rf.infos, fieldType, sourceDocs, runs, outputColumn(), pendingLoaders, mr);
+          loadVectorCol(req, sourceReader, rf.infos, fieldType, sourceDocs, runs, outputColumn(), pendingLoaders, mr,
+                        retrieval);
         }
         break;
       }

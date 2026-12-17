@@ -572,6 +572,24 @@ void loadCachedStrColForSegment(SearchRequest& req, IndexReader& reader,
                                           present, mr, output, retrieval);
     }
   }
+  // Column-only strings: the batch reads the returned values alone. A
+  // dictionary column keeps the in-place reader.
+  if (auto* bytes = info->bytesColumn(); bytes && !bytes->dictionary() && postings.core().isCached(bytes->values)) {
+    bool multi = fieldType.multiValued();
+    retrieval.loadBytes(postings, *info, rows, segDocs,
+        [multi, single, multiple, present, &mr, output](uint32_t row, std::string_view value, int64_t index,
+                                                        int64_t count) {
+          if (!multi) {
+            single[row] = outputTerm(value, mr, output);
+            if (present) present[row] = 1;
+            return;
+          }
+          auto& target = multiple[row];
+          if (index == 0) build::allocArray(target.v, count, mr);
+          const_cast<std::string_view*>(target.v.data())[index] = outputTerm(value, mr, output);
+        });
+    return;
+  }
   loadMappedStrColForSegment(postings, *info, fieldType, rows, segDocs, single, multiple, present, mr, output);
 }
 
