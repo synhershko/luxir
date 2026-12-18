@@ -2,15 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "CacheDirFactory.h"
 
+#include <cstdio>
+
 namespace luxir {
 
 CacheDirFactory::CacheDirFactory(std::unique_ptr<DirectoryFactory> inner, uint64_t bytes, uint64_t requestPinBytes,
-    bool headroom, uint64_t reserve, uint64_t mergeGapBytes)
+    bool headroom, uint64_t reserve, CacheSourceTuning tuning)
     : DelegatingDirFactory(std::move(inner)), pinLimit(requestPinBytes), capacity(bytes), headroom(headroom), reserve(reserve),
-      mergeGap(mergeGapBytes) {
+      tuning(tuning) {
   if (!delegate) throw std::invalid_argument("cache needs a storage backend");
   if (delegate->find<CacheDirFactory>()) throw std::invalid_argument("cache storage layer cannot be repeated");
   if (!bytes || bytes > INT64_MAX) throw std::invalid_argument("store layer 'cache': 'bytes' must be between 1 and INT64_MAX");
+  if (!tuning.ioThreads) throw std::invalid_argument("store layer 'cache': 'io-threads' must be positive");
   auto account = delegate->memory();
   if (!account) account = std::make_shared<StorageMemory>(bytes);
   cache::CacheOptions options;
@@ -18,8 +21,11 @@ CacheDirFactory::CacheDirFactory(std::unique_ptr<DirectoryFactory> inner, uint64
   options.headroom = headroom;
   options.headroomReserveBytes = reserve;
   options.reclaimReserveBytes = std::min(options.reclaimReserveBytes, bytes / 16);
-  options.mergeGapBytes = mergeGapBytes;
+  options.maxReadBytes = tuning.maxReadBytes;
+  options.mergeAmplification = tuning.mergeAmplification;
+  options.mergeGapBytes = tuning.mergeGapBytes;
   storage = std::make_shared<CacheStorage>(options, std::move(account));
+  if (auto* fs = delegate->find<FSDirFactory>()) fs->setReadThreads(tuning.ioThreads);
 }
 
 std::shared_ptr<Directory> CacheDirFactory::directory(StorageRoot root, std::string_view path, ViewOptions options) {
@@ -29,9 +35,13 @@ std::shared_ptr<Directory> CacheDirFactory::directory(StorageRoot root, std::str
 }
 
 std::string CacheDirFactory::describe() const {
+  char amplification[32];
+  std::snprintf(amplification, sizeof(amplification), "%g", tuning.mergeAmplification);
   return "cache[bytes=" + std::to_string(capacity) + ",request-pin-bytes=" + std::to_string(pinLimit)
       + ",headroom=" + (headroom ? "true" : "false") + ",headroom-reserve-bytes=" + std::to_string(reserve)
-      + ",merge-gap-bytes=" + std::to_string(mergeGap) + "](" + delegate->describe() + ")";
+      + ",max-read-bytes=" + std::to_string(tuning.maxReadBytes) + ",merge-amplification=" + amplification
+      + ",merge-gap-bytes=" + std::to_string(tuning.mergeGapBytes) + ",io-threads=" + std::to_string(tuning.ioThreads)
+      + "](" + delegate->describe() + ")";
 }
 
 } // namespace luxir
