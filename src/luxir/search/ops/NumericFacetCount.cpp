@@ -118,7 +118,7 @@ struct TermZoneCounter {
 // and under an array domain, whose docs the zone walk would point-read one
 // by one as the doc walk does.
 bool countZones(IntFacetReq& facet, int32_t segnum, DocSet* domain, int64_t& missing,
-                auto&& add) {
+                auto&& add, DomainPart part) {
   const auto* info = facet.numberFieldInfo(segnum);
   if (info == nullptr || !FacetReq::valuesAreDocuments(*info)
       || (domain != nullptr && domain->type == DocSet::Type::ARRAY)
@@ -128,25 +128,103 @@ bool countZones(IntFacetReq& facet, int32_t segnum, DocSet* domain, int64_t& mis
   TermZoneCounter<std::remove_reference_t<decltype(add)>> counter{add};
   bool walked = false;
   facet.withIntColumn(domain, segnum, missing, [&](IntColReader& column, int32_t maxDoc) {
-    walked = forEachIntColZone(domain, column, maxDoc, missing, counter);
+    walked = forEachIntColZone(domain, column, maxDoc, missing, counter, part);
   });
   return walked;
 }
 
 } // namespace
 
-void IntFacetReq::Calc::countSegment(MergeableIntFacet& data, int32_t segnum, DocSet* domain,
-                                     ExecutionProfilePieceState* profile) {
+void IntFacetReq::Calc::initCounts(MergeableIntFacet& data) {
+  if (!std::holds_alternative<std::monostate>(data.counts)) return;
   auto& facet = thisOp();
-  if (std::holds_alternative<std::monostate>(data.counts)) {
-    if (facet.useVector) {
-      int64_t range = facet.globalMax - facet.globalMin + 1;
-      data.counts = MergeableIntFacet::CountVector(range, 0);
-      data.minValue = facet.globalMin;
-    } else {
-      data.counts = MergeableIntFacet::IntHash();
+  if (facet.useVector) {
+    int64_t range = facet.globalMax - facet.globalMin + 1;
+    data.counts = MergeableIntFacet::CountVector(range, 0);
+    data.minValue = facet.globalMin;
+  } else {
+    data.counts = MergeableIntFacet::IntHash();
+  }
+}
+
+int32_t IntFacetReq::Calc::countParts(int32_t segnum, DocSet* domain) {
+  int32_t maxDoc = thisOp().reader.segments()[(size_t)segnum].maxDoc();
+  // An absent field counts the whole domain as missing in one step.
+  if (maxDoc / 3 < segmentPartDocs || thisOp().numberFieldInfo(segnum) == nullptr) return 1;
+  int32_t parts = (domain ? domain->card() : maxDoc) / segmentPartDocs;
+  return parts < 3 ? 1 : parts;
+}
+
+void IntFacetReq::Calc::addCounts(MergeableIntFacet& data, MergeableIntFacet& from) {
+  auto* merged = MergeableIntFacet::merge(&data, &from);
+  // merge() keeps the larger of two maps.
+  if (merged != &data) {
+    data.counts = std::move(merged->counts);
+    data.missing_num = merged->missing_num;
+    data.minValue = merged->minValue;
+  }
+}
+
+void IntFacetReq::Calc::countColumnParts(FanoutScope& tg, MergeableIntFacet& data, int32_t segnum,
+                                         DocSet* domain, int32_t parts) {
+  int32_t first = 0;
+  if (!thisOp().useVector) {
+    // The number of values is not known up front: count one part and see.
+    MergeableIntFacet probe;
+    initCounts(probe);
+    countColumn(probe, segnum, domain, {0, parts});
+    size_t values = std::get<MergeableIntFacet::IntHash>(probe.counts).size();
+    addCounts(data, probe);
+    first = 1;
+    if (values > (size_t)segmentPartMapValues) {
+      for (int32_t i = first; i < parts; i++) countColumn(data, segnum, domain, {i, parts});
+      return;
     }
   }
+  // Threads other than the caller count into states of their own. A state is
+  // reused by later shares, so there are about as many as threads at once.
+  AtomicMerger<MergeableIntFacet> others;
+  struct Parts {
+    Calc& calc;
+    MergeableIntFacet& own;
+    AtomicMerger<MergeableIntFacet>& others;
+    int32_t segnum;
+    DocSet* domain;
+    int32_t parts;
+    FanoutScope& scope;
+
+    // The caller starts at the last child: list the parts last first, so that
+    // every thread walks forward.
+    void run(MergeableIntFacet& data, size_t child) const {
+      calc.countColumn(data, segnum, domain, {parts - 1 - (int32_t)child, parts});
+    }
+    auto operator()(size_t child) {
+      return [this, child] { run(own, child); };
+    }
+    auto share(size_t begin, size_t end) {
+      return [*this, begin, end] {
+        std::unique_ptr<MergeableIntFacet> state(others.obtain());
+        calc.initCounts(*state);
+        for (size_t child = end; child-- > begin && !scope.canceled();) run(*state, child);
+        others.release(state.release());
+      };
+    }
+  };
+  {
+    FanoutScope scope = tg.child();
+    Parts makeTask{*this, data, others, segnum, domain, parts, scope};
+    task_group_fanout(&scope, (size_t)(parts - first), FanoutKind::EXHAUSTIVE,
+        [&](size_t) { return FanoutSize{1, 0}; }, makeTask);
+    scope.join();
+  }
+  std::unique_ptr<MergeableIntFacet> rest(others.obtain());
+  addCounts(data, *rest);
+}
+
+void IntFacetReq::Calc::countSegment(FanoutScope* tg, MergeableIntFacet& data, int32_t segnum,
+                                     DocSet* domain, ExecutionProfilePieceState* profile) {
+  auto& facet = thisOp();
+  initCounts(data);
   int32_t maxDoc = facet.reader.segments()[(size_t)segnum].maxDoc();
   if (profile != nullptr) {
     profile->wire.max_doc = maxDoc;
@@ -214,32 +292,44 @@ void IntFacetReq::Calc::countSegment(MergeableIntFacet& data, int32_t segnum, Do
     profile->details.emplace_back("parent-count=column-domain");
     profile->details.emplace_back(domainDesc(domain));
   }
+  int32_t parts = fanoutCallerStartsAtBack(tg) ? countParts(segnum, domain) : 1;
+  if (parts > 1) {
+    if (profile != nullptr) profile->details.emplace_back(std::format("parts={}", parts));
+    countColumnParts(*tg, data, segnum, domain, parts);
+    return;
+  }
+  countColumn(data, segnum, domain, {});
+}
+
+void IntFacetReq::Calc::countColumn(MergeableIntFacet& data, int32_t segnum, DocSet* domain,
+                                    DomainPart part) {
+  auto& facet = thisOp();
   if (auto* countVec = std::get_if<MergeableIntFacet::CountVector>(&data.counts)) {
     int64_t minVal = data.minValue;
     if (countZones(facet, segnum, domain, data.missing_num,
                    [countVec, minVal](int64_t value, int64_t count) LUXIR_INLINE {
                      (*countVec)[value - minVal] += count;
-                   })) {
+                   }, part)) {
       return;
     }
     facet.facetSegIntDistinct(domain, segnum, data.missing_num,
       [countVec, minVal](int32_t docid, int64_t val) LUXIR_INLINE {
         unused(docid);
         (*countVec)[val - minVal]++;
-      });
+      }, part);
   } else {
     auto* countMap = &std::get<MergeableIntFacet::IntHash>(data.counts);
     if (countZones(facet, segnum, domain, data.missing_num,
                    [countMap](int64_t value, int64_t count) LUXIR_INLINE {
                      (*countMap)[value] += count;
-                   })) {
+                   }, part)) {
       return;
     }
     facet.facetSegIntDistinct(domain, segnum, data.missing_num,
       [countMap](int32_t docid, int64_t val) LUXIR_INLINE {
         unused(docid);
         (*countMap)[val]++;
-      });
+      }, part);
   }
 }
 

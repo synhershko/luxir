@@ -27,12 +27,12 @@ using namespace luxir::test;
 namespace {
 
 struct SegmentRangesFixture {
-  static constexpr std::array<int32_t, 3> SEGMENTS{1, 4, 64};
+  static constexpr std::array<int32_t, 5> SEGMENTS{1, 2, 4, 14, 64};
   std::string name;
   CollectionHelper helper;
 
   explicit SegmentRangesFixture(int32_t segments)
-      : name("segment_ranges_bm_" + std::to_string(segments)), helper(name) {
+      : name("segment_ranges_bm3_" + std::to_string(segments)), helper(name) {
     int64_t docs = unit_tests ? 6400 : 8'000'000;
     std::vector<int32_t> shape((size_t)segments, (int32_t)(docs / segments));
     if (helper.indexMatchesShape(shape)) return;
@@ -54,6 +54,12 @@ struct SegmentRangesFixture {
       auto& price = inv.getIndexHandler("price_d");
       auto& quantity = inv.getIndexHandler("quantity_i");
       auto& category = inv.getIndexHandler("category_s");
+      // Integer facet keys: 100 and 50K adjacent values, 1000 and about 1M
+      // values spread too far apart for an array of counts.
+      auto& group = inv.getIndexHandler("group_i");
+      auto& item = inv.getIndexHandler("item_i");
+      auto& site = inv.getIndexHandler("site_i");
+      auto& user = inv.getIndexHandler("user_i");
       for (int32_t doc = 0; doc < count; doc++) {
         inv.startDoc();
         body = "zz ";
@@ -66,6 +72,10 @@ struct SegmentRangesFixture {
         price.index(inv, value);
         quantity.index(inv, (int64_t)(random() % 100));
         category.index(inv, std::string_view(categories[random() % categories.size()]));
+        group.index(inv, (int64_t)(random() % 100));
+        item.index(inv, (int64_t)(random() % 50'000));
+        site.index(inv, (int64_t)(random() % 1000) * 100'003);
+        user.index(inv, (int64_t)(random() % 1'000'000) * 1'009);
         inv.finishDoc();
       }
       writer->releaseInverter(inv, true);
@@ -97,6 +107,18 @@ const std::vector<RangeCase>& rangeCases() {
       {"count_rare_and", topDocs("body_t:dd AND body_t:cc", R"j("limit":0,"count_limit":-1)j")},
       {"rare_stats", topDocs("body_t:dd", R"j("limit":0,"ops":{"s":"sum(price_d)"})j")},
       {"facet", topDocs("body_t:aa", R"j("limit":0,"ops":{"f":{"field_facet":{"field":"category_s","limit":5}}})j")},
+      {"facet_all_group", R"j({"ops":{"f":{"field_facet":{"field":"group_i","limit":10}}}})j"},
+      {"facet_aa_group", topDocs("body_t:aa", R"j("limit":0,"ops":{"f":{"field_facet":{"field":"group_i","limit":10}}})j")},
+      {"facet_cc_group", topDocs("body_t:cc", R"j("limit":0,"ops":{"f":{"field_facet":{"field":"group_i","limit":10}}})j")},
+      {"facet_all_item", R"j({"ops":{"f":{"field_facet":{"field":"item_i","limit":10}}}})j"},
+      {"facet_aa_item", topDocs("body_t:aa", R"j("limit":0,"ops":{"f":{"field_facet":{"field":"item_i","limit":10}}})j")},
+      {"facet_cc_item", topDocs("body_t:cc", R"j("limit":0,"ops":{"f":{"field_facet":{"field":"item_i","limit":10}}})j")},
+      {"facet_all_site", R"j({"ops":{"f":{"field_facet":{"field":"site_i","limit":10}}}})j"},
+      {"facet_aa_site", topDocs("body_t:aa", R"j("limit":0,"ops":{"f":{"field_facet":{"field":"site_i","limit":10}}})j")},
+      {"facet_cc_site", topDocs("body_t:cc", R"j("limit":0,"ops":{"f":{"field_facet":{"field":"site_i","limit":10}}})j")},
+      {"facet_all_user", R"j({"ops":{"f":{"field_facet":{"field":"user_i","limit":10}}}})j"},
+      {"facet_aa_user", topDocs("body_t:aa", R"j("limit":0,"ops":{"f":{"field_facet":{"field":"user_i","limit":10}}})j")},
+      {"facet_cc_user", topDocs("body_t:cc", R"j("limit":0,"ops":{"f":{"field_facet":{"field":"user_i","limit":10}}})j")},
       {"rank_pruned", topDocs("body_t:aa OR body_t:cc", R"j("limit":10)j")},
   };
   return cases;

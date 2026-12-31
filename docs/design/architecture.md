@@ -82,9 +82,10 @@ every core busy even when work is skewed.
 
 - **Search** parallelizes across segments and across the independent
   operations in a request; cores that finish small segments steal work from
-  large ones. Vector scans split inside a segment too, and exhaustive counts
-  and metrics take a large segment in document ranges. Range boundaries do not depend on the schedule, so neither
-  do floating-point results. A count splits only if each range can afford a
+  large ones. Vector scans split inside a segment too, and exhaustive counts,
+  metrics and the column counts of integer field facets (into maps only while the values are few) take a large segment
+  in document ranges. Range boundaries do not depend on the schedule, so
+  neither do floating-point results. A count splits only if each range can afford a
   scorer of its own (terms, phrases and boolean queries over them, without
   filter cache entries).
 - **Indexing** is a flow-graph pipeline: document processing, inversion,

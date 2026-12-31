@@ -239,7 +239,8 @@ public:
   // a value in the int column field (single or multi-valued).
   // missing is an out parameter that is incremented for every domain doc that does not have the field.
   // The value returned is if the field exists in the segment.
-  bool facetSegIntCol(DocSet* domain, int32_t segnum, int64_t& missing_num, auto&& callback) {
+  bool facetSegIntCol(DocSet* domain, int32_t segnum, int64_t& missing_num, auto&& callback,
+                      DomainPart part = {}) {
     auto& segment = reader.segments()[segnum];
     int32_t maxDoc = segment.maxDoc();
     auto* info = numberFieldInfo(segnum);
@@ -252,7 +253,7 @@ public:
     // domain-type x single/multi x dense/sparse dispatch (and the one
     // (BitDocSet*)/(ArrDocSet*) cast); callback is per value.
     IntColReader intColReader(segment.postingsReader(), *info);
-    forEachIntColValue(domain, intColReader, maxDoc, missing_num, callback);
+    forEachIntColValue(domain, intColReader, maxDoc, missing_num, callback, part);
     return true;
   }
 
@@ -263,14 +264,14 @@ public:
   // can repeat a value within a doc; everything else hands the caller's
   // callback to the plain walk unchanged.
   bool facetSegIntDistinct(DocSet* domain, int32_t segnum, int64_t& missing_num,
-                           auto&& callback) {
+                           auto&& callback, DomainPart part = {}) {
     auto* info = numberFieldInfo(segnum);
     if (!info || valuesAreDocuments(*info) || !(info->flags & FieldType::MULTI_ARRAY)) {
       return facetSegIntCol(domain, segnum, missing_num,
-                            std::forward<decltype(callback)>(callback));
+                            std::forward<decltype(callback)>(callback), part);
     }
     return facetSegIntBucketsDedup(domain, segnum, missing_num,
-        [](int64_t value) -> std::optional<int64_t> { return value; }, callback);
+        [](int64_t value) -> std::optional<int64_t> { return value; }, callback, part);
   }
 
   // Deliver a document once per mapped bucket. bucketOf returns an optional
@@ -293,7 +294,7 @@ public:
   // additional instantiations otherwise change GCC's hot-loop codegen.
   bool LUXIR_NOINLINE facetSegIntBucketsDedup(
       DocSet* domain, int32_t segnum, int64_t& missing_num,
-      auto&& bucketOf, auto&& callback) {
+      auto&& bucketOf, auto&& callback, DomainPart part = {}) {
     return withIntColumn(domain, segnum, missing_num,
         [&](IntColReader& column, int32_t maxDoc) {
           if (column.multiSet()) {
@@ -306,7 +307,7 @@ public:
                   lastDoc = doc;
                   lastBucket = *bucket;
                   callback(doc, *bucket);
-                });
+                }, part);
           } else {
             FacetCountResource resource(req.memoryTracker, facetName, "facet document dedup");
             DocBucketSet seen{&resource};
@@ -320,7 +321,7 @@ public:
                     lastDoc = doc;
                   }
                   if (seen.insert(*bucket).second) callback(doc, *bucket);
-                });
+                }, part);
           }
         });
   }
@@ -1491,7 +1492,7 @@ public:
         for (size_t i = 0; i < input.size(); i++) {
           auto profile = profilePiece(profileRun, (int32_t)i);
           driver.contribute([&](MergeableIntFacet& data) {
-            countSegment(data, (int32_t)i, input[i].get(), profile.get());
+            countSegment(tg, data, (int32_t)i, input[i].get(), profile.get());
           });
         }
         return;
@@ -1555,12 +1556,30 @@ public:
       if (!input.empty()) input[(size_t)segnum] = std::move(domainHandle);
       auto profile = profilePiece(profileRun, segnum);
       driver.contribute([&](MergeableIntFacet& data) {
-        countSegment(data, segnum, domain, profile.get());
+        countSegment(tg, data, segnum, domain, profile.get());
       });
     };
 
-    void countSegment(MergeableIntFacet& data, int32_t segnum, DocSet* domain,
+    void countSegment(FanoutScope* tg, MergeableIntFacet& data, int32_t segnum, DocSet* domain,
                       ExecutionProfilePieceState* profile);
+
+    // Gives an unused accumulator its representation.
+    void initCounts(MergeableIntFacet& data);
+
+    // How many parts (DomainPart) the column count of a segment's domain is
+    // taken in.
+    int32_t countParts(int32_t segnum, DocSet* domain);
+
+    // Counts one part of a segment's domain from its column.
+    void countColumn(MergeableIntFacet& data, int32_t segnum, DocSet* domain, DomainPart part);
+
+    // Adds another accumulator's counts to data's.
+    static void addCounts(MergeableIntFacet& data, MergeableIntFacet& from);
+
+    // countColumn over all parts, on several threads where the request's
+    // fan-out finds that worthwhile and the values are few enough.
+    void countColumnParts(FanoutScope& tg, MergeableIntFacet& data, int32_t segnum,
+                          DocSet* domain, int32_t parts);
 
     // The count pass as keyed batches: each batch of (value key, doc) goes to
     // the inline calculators whole, which share one read per metric column.

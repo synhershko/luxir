@@ -8678,6 +8678,86 @@ TEST_F(SearchEngineTest, maxParallelNeverChangesResults) {
   }
 }
 
+// The column counts of a large segment's integer facets are taken in ranges,
+// into an array of counts or a map by the spread of the values.
+TEST_F(SearchEngineTest, facetRangesNeverChangeResults) {
+  SearchOverridesGuard guard(segmentPartDocs, segmentPartMapValues, forcedFieldFacetStrategy);
+  forcedFieldFacetStrategy = FieldFacetStrategy::COLUMN_DOMAIN;
+  CollectionHelper helper("facet_ranges");
+  helper.getIndexWriter()->snapshots.readers.filterCache = std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0});
+  std::vector<Doc> docs;
+  for (int64_t i = 0; i < 30001; i++) {
+    std::string body = "all";
+    if (i % 2) body += " half";
+    if (i % 97 == 0) body += " rare";
+    int64_t few = i % 7, many = (i * 7919) % 20000;
+    if (i % 5 == 0) {  // no values
+      docs.push_back(flatdoc("id", std::to_string(i), "body_t", body));
+    } else {
+      docs.push_back(flatdoc("id", std::to_string(i), "body_t", body, "few_i", few, "many_i", many,
+          "wide_i", many * 101, "multi_is", std::vector<int64_t>{few, few, many % 11},
+          "spread_is", std::vector<int64_t>{few * 1'000'003, few * 1'000'003, many * 101}));
+    }
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  ASSERT_EQ(1u, helper.getIndexWriter()->snapshots.readers.getReader()->segments().size());
+
+  auto run = [&](std::string_view body, int32_t maxParallel) {
+    TaskSpawnCounter spawns;
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(body, req->rawRequest(), req->mr);
+    req->collection("facet_ranges").execute(maxParallel);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    if (!req->ok() || req->responses.size() != 1) return std::pair<std::string, int64_t>{"", 0};
+    glz::generic_sorted_u64 json;
+    EXPECT_FALSE(glz::read_json(json, renderSearchResponseBody(req->responses[0]->proto)));
+    return std::pair<std::string, int64_t>{glz::write_json(json).value(), spawns.count()};
+  };
+  FanoutLoadGuard load;
+  FanoutGrainGuard grain(1);
+  auto check = [&] {
+    for (std::string_view field : {"few_i", "many_i", "wide_i", "multi_is", "spread_is"}) {
+      // All documents, a bitset domain and an array domain.
+      for (std::string_view query : {"*:*", "body_t:half", "body_t:rare"}) {
+        std::string body = fmt::format(R"j({{"query":"{}","limit":0,"count_limit":-1,"ops":{{
+            "top":{{"field_facet":{{"field":"{}","limit":5,"missing":true}}}},
+            "all":{{"field_facet":{{"field":"{}","limit":-1}}}},
+            "under":{{"field_facet":{{"field":"few_i","limit":-1,"ops":{{
+                "sub":{{"field_facet":{{"field":"{}","limit":2}}}}}}}}}}}}}})j", query, field, field, field);
+        SCOPED_TRACE(body);
+        segmentPartDocs = 1 << 17;
+        auto whole = run(body, -1);
+        segmentPartDocs = 64;
+        EXPECT_NE("", whole.first);
+        for (int32_t maxParallel : {-2, -1, 0, 1}) {
+          auto split = run(body, maxParallel);
+          EXPECT_EQ(whole.first, split.first) << maxParallel;
+          if (maxParallel == -2) { EXPECT_EQ(0, split.second); }
+          if (maxParallel == -1) { EXPECT_GT(split.second, whole.second); }
+        }
+      }
+    }
+  };
+  check();
+  // Maps are shared out only while a part holds few values. An array of counts
+  // is not limited.
+  segmentPartDocs = 64;
+  for (int32_t mapValues : {1 << 14, 10}) {
+    segmentPartMapValues = mapValues;
+    for (std::string_view field : {"wide_i", "many_i"}) {
+      std::string body = fmt::format(R"j({{"query":"*:*","limit":0,"ops":{{"f":{{"field_facet":{{"field":"{}"}}}}}}}})j", field);
+      auto split = run(body, -1);
+      EXPECT_EQ(field == "many_i" || mapValues > 10, split.second > 0) << field << " " << mapValues;
+      EXPECT_EQ(run(body, -2).first, split.first) << field << " " << mapValues;
+    }
+  }
+  segmentPartMapValues = 1 << 14;
+  std::vector<std::string> gone;
+  for (int i = 0; i < 30001; i += 7) gone.push_back(std::to_string(i));
+  ASSERT_TRUE(helper.deleteByIds(gone, UpdateMessage::COMMIT).success);
+  check();
+}
+
 // A large segment's counts, domains and metrics are taken in document ranges.
 // No mode may change a result, and counts must equal the unsplit ones.
 TEST_F(SearchEngineTest, segmentRangesNeverChangeResults) {

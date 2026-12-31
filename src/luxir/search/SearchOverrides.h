@@ -185,6 +185,11 @@ inline bool disableCardinalityOrdSetsForTests = false;
 // documents, 64K to 256K were about equally fast; smaller parts cost cheap
 // counts more in bookkeeping, and larger ones balance worse.
 inline int32_t segmentPartDocs = 1 << 17;
+// The most values the first part of an integer facet counted into maps may hold
+// for the other parts to be shared with other threads. Each thread's map holds
+// most of the values, so with many of them the maps and their merge cost more
+// than the split saves.
+inline int32_t segmentPartMapValues = 1 << 14;
 // Force forEachIntColBatch to gather its batches with the doc walk.
 inline bool disableColumnBatchWalkForTests = false;
 
