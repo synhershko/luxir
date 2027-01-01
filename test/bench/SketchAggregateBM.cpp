@@ -38,7 +38,7 @@ struct SketchAggregateCase {
 
 // Keep the complete requests together so alternate API surfaces can use the
 // same corpus, execution loop, and registrations.
-constexpr std::array<SketchAggregateCase, 19> cases{{
+constexpr std::array<SketchAggregateCase, 20> cases{{
   {R"json({"ops":{"metric":"cardinality(user_s)"}})json"},
   {R"json({"ops":{"metric":"cardinality(size_i)"}})json"},
   {R"json({"ops":{"metric":"percentile(latency_d,99)"}})json"},
@@ -59,6 +59,8 @@ constexpr std::array<SketchAggregateCase, 19> cases{{
   {R"json({"query":"size_i:[0 TO 49]","limit":0,"count_limit":-1,"ops":{"metric":"cardinality(id)"}})json", 49},
   // Many small digests: about 20 values per bucket, all in the exact window.
   {R"json({"ops":{"sizes":{"field_facet":{"field":"size_i","limit":-1,"ops":{"metric":"percentile(latency_d,99)"}}}}})json", -1, "sizes"},
+  // One dense distinct-count sketch per bucket.
+  {R"json({"ops":{"hosts":{"field_facet":{"field":"host_s","limit":-1,"ops":{"metric":"cardinality(size_i)"}}}}})json", -1, "hosts", 100},
 }};
 
 struct SketchAggregateValues {
@@ -450,5 +452,6 @@ LUXIR_BENCHMARK_CAPTURE(BM_SketchAggregate, filtered_size_9_cardinality_user, 15
 LUXIR_BENCHMARK_CAPTURE(BM_SketchAggregate, filtered_size_49_cardinality_user, 16);
 LUXIR_BENCHMARK_CAPTURE(BM_SketchAggregate, filtered_size_49_cardinality_id, 17);
 LUXIR_BENCHMARK_CAPTURE(BM_SketchAggregate, facet_size_percentile_99, 18);
+LUXIR_BENCHMARK_CAPTURE(BM_SketchAggregate, facet_all_cardinality_size, 19);
 
 } // namespace

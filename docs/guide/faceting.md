@@ -681,8 +681,8 @@ The typing rules:
 ### Accuracy and memory
 
 `cardinality` is exact up to `threshold` distinct values, then switches to a
-HyperLogLog estimate with a standard error of about 1.6% at the default
-threshold (0.4% at 40000). For indexed STRING/ID inputs, the result may be exact
+HyperLogLog estimate with a standard error of about 0.8% at the default
+threshold (0.2% at 40000). For indexed STRING/ID inputs, the result may be exact
 beyond the threshold. A larger threshold extends the sketch's exact phase and uses
 more memory; 0 estimates from the first value.
 
@@ -769,7 +769,7 @@ returns 0 and the other functions return `null`.
   }},
   "users": {"expr_op": {
     "expr": "cardinality_merge($u)",
-    "vars": {"u": ["AQIDAAAMuAsAAA...", "AQIDAAAMuAsAAA..."]}
+    "vars": {"u": ["AQIDAAAOuAsAAA...", "AQIDAAAOuAsAAA..."]}
   }}
 }
 ```
@@ -791,14 +791,15 @@ Merge rules:
   term bytes) and their nature (number, date unit, decimal scale, boolean,
   IP, geo point). An integer field and an integer expression share a domain;
   `5`, `5.0`, and the term `"5"` are different domains and do not merge.
-- Distinct-count states with different thresholds merge at the smallest
-  threshold: exact hash sets are unioned and stay exact while the union has
-  at most that many hashes; otherwise registers of a larger precision fold
-  down to the smaller one, which gives the registers that one sketch at the
-  smaller precision would hold. Union, register maximum, and folding are
-  commutative and associative, so merged distinct-count states are identical
-  for every order and grouping of the inputs, and merging the states of
-  disjoint or overlapping parts gives the state of the whole.
+- Distinct-count states with different thresholds or precisions merge at the
+  smallest threshold and the smallest precision: exact hash sets are unioned
+  and stay exact while the union has at most that many hashes; otherwise
+  registers of a larger precision fold down to the smaller one, which gives the
+  registers that one sketch at the smaller precision would hold. Union,
+  register maximum, and folding are commutative and associative, so merged
+  distinct-count states are identical for every order and grouping of the
+  inputs, and merging the states of disjoint or overlapping parts gives the
+  state of the whole.
 - Percentile states with different compressions merge at the smallest
   compression. One merge collects every value and centroid of its inputs and
   folds them once in sorted order, so its result does not depend on input
@@ -846,7 +847,7 @@ are in their field's unit.
 | 2 | u8 | lane: 1 integer, 2 double, 3 term bytes |
 | 3 | u8 | nature: 0 number, 1 date ms, 2 date ns, 3 geo point, 4 boolean, 5 IP, 16 + s decimal of scale s |
 | 4 | u8 | form: 0 exact hashes, 1 registers |
-| 5 | u8 | precision p, derived from the threshold |
+| 5 | u8 | precision p, in [4, 18]; written as `bit_width(4 * ceil(threshold / 0.75))`, at least 4 |
 | 6 | u32 | threshold, in [0, 40000] |
 | 10 | form 0: u32 n, then n x u64 | n <= threshold distinct hashes, strictly ascending |
 | 10 | form 1: 2^p x u8 | the registers, each at most 65 - p |

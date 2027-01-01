@@ -21,10 +21,12 @@ using luxir::HyperLogLog;
 using luxir::TDigest;
 
 TEST(HyperLogLog, PrecisionFollowsThreshold) {
-  EXPECT_EQ(12, HyperLogLog::precisionForThreshold(3000));
   EXPECT_EQ(4, HyperLogLog::precisionForThreshold(0));
-  EXPECT_EQ(4, HyperLogLog::precisionForThreshold(5));
-  EXPECT_EQ(16, HyperLogLog::precisionForThreshold(40000));
+  EXPECT_EQ(5, HyperLogLog::precisionForThreshold(5));
+  EXPECT_EQ(10, HyperLogLog::precisionForThreshold(100));
+  EXPECT_EQ(13, HyperLogLog::precisionForThreshold(1000));
+  EXPECT_EQ(14, HyperLogLog::precisionForThreshold(3000));
+  EXPECT_EQ(18, HyperLogLog::precisionForThreshold(40000));
 }
 
 TEST(HyperLogLog, ExactBelowThreshold) {
@@ -40,7 +42,7 @@ TEST(HyperLogLog, ExactBelowThreshold) {
 }
 
 TEST(HyperLogLog, DenseErrorWithinBounds) {
-  // p = 12: standard error 1.04 / 64 = 1.6%. Allow about four sigma.
+  // p = 14: standard error 1.04 / 128 = 0.8%. Allow about four sigma.
   for (uint64_t distinct : {3500ULL, 20000ULL, 300000ULL, 2000000ULL}) {
     HyperLogLog sketch(3000);
     for (uint64_t i = 0; i < distinct; i++) {
@@ -48,7 +50,7 @@ TEST(HyperLogLog, DenseErrorWithinBounds) {
     }
     double error = std::fabs((double)sketch.estimate() - (double)distinct)
         / (double)distinct;
-    EXPECT_LT(error, 0.065) << distinct;
+    EXPECT_LT(error, 0.0325) << distinct;
   }
 }
 

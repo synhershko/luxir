@@ -23,11 +23,11 @@ namespace luxir {
 // Below precisionThreshold distinct hashes the sketch keeps the hashes
 // themselves, so the count is exact up to 64-bit hash collisions. Past the
 // threshold it converts to 2^p one-byte HyperLogLog registers, with p chosen
-// from the threshold (12 for the default 3000, at most 18). The dense
+// from the threshold (14 for the default 3000, at most 18). The dense
 // estimate uses Ertl's improved raw estimator ("New cardinality estimation
 // algorithms for HyperLogLog sketches", 2017), which is unbiased over the
 // whole range without the empirical bias tables of HLL++ and has a relative
-// standard error of about 1.04 / sqrt(2^p): 1.6% at p = 12.
+// standard error of about 1.04 / sqrt(2^p): 0.8% at p = 14.
 class HyperLogLog {
 public:
   using ExactSet = boost::unordered_flat_set<
@@ -43,11 +43,12 @@ public:
   ExactSet exact;
   std::pmr::vector<uint8_t> registers; // nonempty once dense
 
-  // Enough registers that the dense estimate at the threshold is about as
-  // accurate as a hash table of that many entries at 0.75 load would allow.
+  // As many register bytes as a hash table of `threshold` 4-byte entries at
+  // 0.75 load takes, rounded to a power of two. This is the mapping of
+  // Elasticsearch's precision_threshold, so equal thresholds have equal error.
   static int precisionForThreshold(int64_t threshold) {
-    double entries = std::ceil((double)std::max<int64_t>(threshold, 1) / 0.75);
-    int p = (int)std::ceil(std::log2(entries));
+    uint64_t entries = (uint64_t)std::ceil((double)threshold / 0.75);
+    int p = (int)std::bit_width(entries * sizeof(uint32_t));
     return std::clamp(p, MIN_PRECISION, MAX_PRECISION);
   }
 

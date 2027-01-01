@@ -291,7 +291,7 @@ TEST_F(SketchStateTest, mergeFunctionsHandleNullsEmptyInputsAndBuckets) {
 TEST_F(SketchStateTest, mergeMemoryIsChargedToTheRequest) {
   CollectionHelper helper;
   helper.indexAll({flatdoc("id", "a", "n_i", 1)}, UpdateMessage::COMMIT);
-  // 40 dense states of 4 KB registers each: about 160 KB decoded.
+  // 40 dense states of 16 KB registers each: about 640 KB decoded.
   std::vector<std::string> states;
   std::vector<uint64_t> hashes;
   for (uint64_t i = 0; i < 5000; i++) hashes.push_back(HyperLogLog::mix(i));
@@ -305,7 +305,7 @@ TEST_F(SketchStateTest, mergeMemoryIsChargedToTheRequest) {
   auto large = mergeRequest(helper, "main", states, {{"m", "cardinality_merge($s)"}});
   ASSERT_TRUE(large->ok()) << large->errorMsg();
   EXPECT_NEAR(5000.0, (double)large->scalar<int64_t>("m"), 250.0);
-  EXPECT_GT(large->memoryTracker.peak(), 40u * 4096);
+  EXPECT_GT(large->memoryTracker.peak(), 40u * 16384);
   EXPECT_EQ(0u, large->memoryTracker.bytes());
 }
 
@@ -474,6 +474,25 @@ TEST_F(SketchStateTest, distinctMergeIsCommutativeAssociativeAndFoldsPrecision) 
       distinctState(x, 2), distinctState(y, 3000)}));
 }
 
+TEST_F(SketchStateTest, distinctMergeTakesThePrecisionStoredInEachState) {
+  // A state written with fewer registers than its threshold maps to now.
+  auto stateAt = [](uint64_t from, uint64_t to, int precision) {
+    HyperLogLog sketch(3000);
+    sketch.precision = precision;
+    for (uint64_t i = from; i < to; i++) sketch.add(HyperLogLog::mix(i));
+    std::string bytes;
+    sketch_state::writeDistinct(bytes, sketch, {sketch_state::LANE_INTEGER, 0});
+    return bytes;
+  };
+  for (uint64_t split : {1000, 5000}) {  // the coarse state exact, then dense
+    std::string coarse = stateAt(0, split, 12), fine = stateAt(split, 9000, 14);
+    EXPECT_EQ(coarse, mergeDistinct(std::vector<std::string>{coarse}));
+    std::string whole = stateAt(0, 9000, 12);
+    EXPECT_EQ(whole, mergeDistinct(std::vector<std::string>{coarse, fine}));
+    EXPECT_EQ(whole, mergeDistinct(std::vector<std::string>{fine, coarse}));
+  }
+}
+
 TEST_F(SketchStateTest, malformedStatesAreErrors) {
   std::vector<double> values{1, 2, 3};
   std::string raw = digestState(values, 100);
@@ -486,7 +505,7 @@ TEST_F(SketchStateTest, malformedStatesAreErrors) {
   std::vector<uint64_t> many;
   for (uint64_t i = 0; i < 100; i++) many.push_back(HyperLogLog::mix(i));
   std::string dense = distinctState(many, 10);
-  ASSERT_EQ(sketch_state::DISTINCT_HEADER_BYTES + 16u, dense.size());
+  ASSERT_EQ(sketch_state::DISTINCT_HEADER_BYTES + 64u, dense.size());
 
   auto digestError = [](std::string bytes, std::string_view expected) {
     sketch_state::DigestMerger merger;
@@ -543,7 +562,8 @@ TEST_F(SketchStateTest, malformedStatesAreErrors) {
   distinctError(putByte(exact, 2, 9), "domain");
   distinctError(putByte(exact, 3, 7), "domain");
   distinctError(putByte(exact, 4, 2), "form");
-  distinctError(putByte(exact, 5, 18), "precision");
+  distinctError(putByte(exact, 5, 3), "precision");
+  distinctError(putByte(exact, 5, 19), "precision");
   distinctError(putByte(exact, 8, 0xff), "precision");  // threshold over 40000
   distinctError(exact.substr(0, exact.size() - 8), "length");
   distinctError(putByte(exact, 10, 3), "length");  // n over the stored hashes

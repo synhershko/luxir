@@ -313,7 +313,8 @@ public:
 };
 
 // Merges distinct-count states of one domain. The result uses the smallest
-// threshold (hence precision) among the inputs: exact hash sets are unioned
+// threshold and the smallest precision among the inputs; a state's precision
+// need not be the one its threshold maps to now. Exact hash sets are unioned
 // and stay exact while the union fits that threshold; otherwise registers of
 // a higher precision fold down to it. Union, register maximum, and folding
 // are each commutative and associative, so merged states are identical for
@@ -321,7 +322,7 @@ public:
 class DistinctMerger {
   std::pmr::memory_resource* resource;
   int64_t threshold = HyperLogLog::MAX_PRECISION_THRESHOLD;
-  int precision = 0;
+  int precision = HyperLogLog::MAX_PRECISION;
   HyperLogLog::ExactSet exact;
   std::pmr::vector<uint8_t> registers; // nonempty once dense
 
@@ -365,8 +366,9 @@ public:
     }
     if (form != FORM_VALUES && form != FORM_SKETCH) throw StateError("unknown cardinality state form");
     if (stateThreshold > HyperLogLog::MAX_PRECISION_THRESHOLD
-        || statePrecision != HyperLogLog::precisionForThreshold(stateThreshold)) {
-      throw StateError("cardinality state threshold and precision do not match");
+        || statePrecision < HyperLogLog::MIN_PRECISION
+        || statePrecision > HyperLogLog::MAX_PRECISION) {
+      throw StateError("cardinality state threshold or precision is out of range");
     }
     if (domain && !(*domain == stateDomain)) {
       throw StateError("cannot merge cardinality states of different value domains");
@@ -401,7 +403,7 @@ public:
     // Valid: fold it in.
     domain = stateDomain;
     threshold = std::min<int64_t>(threshold, stateThreshold);
-    int target = HyperLogLog::precisionForThreshold(threshold);
+    int target = std::min(precision, statePrecision);
     if (!registers.empty()) densify(target);
     if (form == FORM_VALUES) {
       for (uint32_t i = 0; i < n; i++) {
@@ -422,6 +424,7 @@ public:
   // Requires !empty().
   HyperLogLog finish() {
     HyperLogLog sketch(threshold, resource);
+    sketch.precision = precision;
     if (!registers.empty()) sketch.registers.assign(registers.begin(), registers.end());
     else sketch.exact = exact;
     return sketch;
