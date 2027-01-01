@@ -13,10 +13,12 @@
 
 #include "bench/luxir_bench.h"
 #include "luxir/search/FilterCache.h"
+#include "luxir/search/SearchOverrides.h"
 #include "luxir/server/JsonRequest.h"
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/TaskSpawnCounter.h"
+#include "test/TestUtils.h"
 
 using namespace luxir;
 using namespace luxir::test;
@@ -119,6 +121,10 @@ const std::vector<RangeCase>& rangeCases() {
       {"facet_all_user", R"j({"ops":{"f":{"field_facet":{"field":"user_i","limit":10}}}})j"},
       {"facet_aa_user", topDocs("body_t:aa", R"j("limit":0,"ops":{"f":{"field_facet":{"field":"user_i","limit":10}}})j")},
       {"facet_cc_user", topDocs("body_t:cc", R"j("limit":0,"ops":{"f":{"field_facet":{"field":"user_i","limit":10}}})j")},
+      // As facet_all_*, but from the reader's remembered top values.
+      {"facet_top_group", R"j({"ops":{"f":{"field_facet":{"field":"group_i","limit":10}}}})j"},
+      {"facet_top_item", R"j({"ops":{"f":{"field_facet":{"field":"item_i","limit":10}}}})j"},
+      {"facet_top_user", R"j({"ops":{"f":{"field_facet":{"field":"user_i","limit":10}}}})j"},
       {"rank_pruned", topDocs("body_t:aa OR body_t:cc", R"j("limit":10)j")},
   };
   return cases;
@@ -136,9 +142,15 @@ void BM_SegmentRanges(benchmark::State& state, size_t caseIndex) {
   lock.unlock();
   // The benchmark runner turns the adaptive fan-out off; use its defaults.
   static FanoutGrainGuard* grain = nullptr;
+  static std::unique_ptr<SearchOverridesGuard<FieldFacetStrategy>> strategy;
   if (state.thread_index() == 0) {
     latencies.clear();
     grain = new FanoutGrainGuard(50'000);
+    strategy = std::make_unique<SearchOverridesGuard<FieldFacetStrategy>>(forcedFieldFacetStrategy);
+    // Count every time.
+    if (std::string_view(rangeCases()[caseIndex].name).starts_with("facet_all_")) {
+      forcedFieldFacetStrategy = FieldFacetStrategy::COLUMN_DOMAIN;
+    }
   }
 
   auto reader = fixture->helper.getIndexWriter()->snapshots.readers.getReader();
@@ -165,6 +177,7 @@ void BM_SegmentRanges(benchmark::State& state, size_t caseIndex) {
   latencies.insert(latencies.end(), mine.begin(), mine.end());
   if (state.thread_index() == 0) {
     delete grain;
+    strategy.reset();
   }
   // The last client to finish reports over every client's requests.
   static int finished = 0;

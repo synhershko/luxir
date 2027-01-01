@@ -1318,6 +1318,21 @@ public:
     return true;
   }
 
+  // The reader's remembered top values, when they hold this facet's page.
+  std::shared_ptr<const IndexReader::TopValues> rememberedPage() const {
+    if (!inlineSubOps.empty() || !countOrder.countDescending() || limit < 0 || !selectedInts.empty()
+        || intKeyFilter || (forcedFieldFacetStrategy != FieldFacetStrategy::AUTO
+            && forcedFieldFacetStrategy != FieldFacetStrategy::TOP_TERMS)) {
+      return nullptr;
+    }
+    auto values = reader.topValues(segInfos.name());
+    if (!values || (missing && !values->missing)
+        || (!values->allListed() && (int64_t)values->top.entries.size() < limit)) {
+      return nullptr;
+    }
+    return values;
+  }
+
   // Scan every segment for the column's min/max and decide vector vs map
   // storage based on the resulting range.
   static GlobalRange scanGlobalRange(IndexReader& reader, IndexReader::FieldSegments infos) {
@@ -1351,6 +1366,10 @@ public:
     // dictionaries (walkKeys) when every segment has them.
     bool keyWalk = false;
     std::atomic<int32_t> gatheredDomainsSeen{0};
+    // Every segment comes with all of its live documents: the page is taken
+    // from the reader's top values, or the counts are remembered as such.
+    bool allLiveDocs = false;
+    std::shared_ptr<const IndexReader::TopValues> remembered;
 
     // A key walk needs every segment holding the field to index its terms.
     bool keyWalkable() {
@@ -1474,9 +1493,20 @@ public:
       return (IntFacetReq&)getOp();
     }
 
+    void expectAllLiveDocs() override {
+      if (keyWalk || !thisOp().segInfos.exists()) return;
+      allLiveDocs = true;
+      remembered = thisOp().rememberedPage();
+    }
+
+    void calcAll(FanoutScope* tg, std::span<const DomainHandle> domains) override {
+      if (coversLiveDocs(thisOp().reader, domains)) expectAllLiveDocs();
+      FieldFacetReq::Calc::calcAll(tg, domains);
+    }
+
     // A key walk answers from the term dictionaries.
     IndexReader::FieldSegments wholeColumn() override {
-      return keyWalk ? IndexReader::FieldSegments() : thisOp().segInfos;
+      return keyWalk || remembered ? IndexReader::FieldSegments() : thisOp().segInfos;
     }
 
     void calc(FanoutScope* tg, int32_t segnum,
@@ -1555,10 +1585,23 @@ public:
       }
       if (!input.empty()) input[(size_t)segnum] = std::move(domainHandle);
       auto profile = profilePiece(profileRun, segnum);
+      assert(!allLiveDocs || (domain ? domain->card() : thisOp().reader.segments()[(size_t)segnum].maxDoc())
+          == thisOp().reader.segments()[(size_t)segnum].numLive());
       driver.contribute([&](MergeableIntFacet& data) {
-        countSegment(tg, data, segnum, domain, profile.get());
+        if (!remembered) {
+          countSegment(tg, data, segnum, domain, profile.get());
+        } else if (auto* piece = profile.get()) {
+          piece->wire.max_doc = thisOp().reader.segments()[(size_t)segnum].maxDoc();
+          piece->wire.domain_size = domain ? domain->card() : piece->wire.max_doc;
+          piece->wire.strategy = "toplist";
+          piece->details.emplace_back("parent-count=top-values");
+          piece->details.emplace_back(std::format("{} listed", remembered->top.entries.size()));
+        }
       });
     };
+
+    // Keeps the most frequent values of a count of every live document.
+    void rememberCounts(const MergeableIntFacet& merged);
 
     void countSegment(FanoutScope* tg, MergeableIntFacet& data, int32_t segnum, DocSet* domain,
                       ExecutionProfilePieceState* profile);
@@ -1605,6 +1648,20 @@ public:
     }
 
     void facetResult(MergeableIntFacet& merged) {
+      if (remembered) {
+        int64_t listed = 0;
+        for (const auto& entry : remembered->top.entries) listed += entry.df;
+        std::optional<int64_t> other;
+        auto finalized = finishCountBuckets([&](auto& finalizer) {
+          for (const auto& entry : remembered->top.entries) finalizer.add({entry.ord, entry.df, {}});
+        }, {}, [](int64_t) { return (int64_t)0; }, other);
+        if (other) *other += remembered->total - listed;
+        emitCountPage<int64_t>(finalized, remembered->missing.value_or(0), other,
+            [](const auto& bucket) { return *bucket.key; },
+            [this](auto& buckets) { executeResultChildren(buckets); });
+        return;
+      }
+      if (allLiveDocs) rememberCounts(merged);
       auto lookup = [&](int64_t selected) -> int64_t {
         if (auto* counts = std::get_if<MergeableIntFacet::IntHash>(&merged.counts)) {
           auto it = counts->find(selected);

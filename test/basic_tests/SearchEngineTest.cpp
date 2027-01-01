@@ -8912,6 +8912,141 @@ TEST_F(SearchEngineTest, facetRangesNeverChangeResults) {
   check();
 }
 
+// A numeric facet over every live document leaves its most frequent values with
+// the reader, and later ones take their page from them.
+TEST_F(SearchEngineTest, rememberedTopValuesNeverChangeResults) {
+  SearchOverridesGuard guard(topValuesMinDocs, forcedFieldFacetStrategy);
+  topValuesMinDocs = 0;
+  CollectionHelper helper("facet_top_values");
+  helper.getIndexWriter()->setAutomaticMerges(false);
+  std::vector<Doc> docs;
+  for (int64_t i = 0; i < 6000; i++) {
+    std::string id = std::to_string(i), body = i % 2 ? "all half" : "all";
+    int64_t many = i % 3 ? i % 50 : i;  // over 1024 values, many of them ties
+    if (i % 5 == 0) docs.push_back(flatdoc("id", id, "body_t", body, "n_i", i % 9));
+    else docs.push_back(flatdoc("id", id, "body_t", body, "n_i", i % 9, "few_i", many % 7 - 3, "many_i", many,
+        "wide_i", (many - 3000) * 1'000'003, "multi_is", std::vector<int64_t>{many, many, i % 11}));
+  }
+  auto addSegment = [&](size_t begin, size_t end) {
+    ASSERT_TRUE(helper.indexAll(std::span(docs).subspan(begin, end - begin), UpdateMessage::COMMIT).success);
+  };
+  addSegment(0, 2500);
+  addSegment(2500, 5000);
+  ASSERT_EQ(2u, helper.getIndexWriter()->snapshots.readers.getReader()->segments().size());
+
+  // The results, and whether the page came from the remembered values.
+  auto run = [&](std::string_view field, std::string_view facet, std::string_view query, FieldFacetStrategy strategy) {
+    forcedFieldFacetStrategy = strategy;
+    std::string op = fmt::format(R"j("f":{{"field_facet":{{"field":"{}",{}}}}})j", field, facet);
+    std::string body = query.empty() ? fmt::format(R"j({{"profile":true,"ops":{{{}}}}})j", op)
+        : fmt::format(R"j({{"profile":true,"ops":{{"q":{{"top_docs":{{"query":"{}","limit":0,"ops":{{{}}}}}}}}}}})j", query, op);
+    SCOPED_TRACE(body);
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(body, req->rawRequest(), req->mr);
+    req->collection("facet_top_values").execute(false);
+    EXPECT_TRUE(req->ok()) << req->errorMsg();
+    if (!req->ok()) return std::pair<std::string, bool>{};
+    glz::generic_sorted_u64 json;
+    std::string rendered = renderSearchResponseBody(req->responses[0]->proto);
+    EXPECT_FALSE(glz::read_json(json, rendered));
+    return std::pair{glz::write_json(json["ops"]).value(), rendered.contains("parent-count=top-values")};
+  };
+  constexpr auto AUTO = FieldFacetStrategy::AUTO, COLUMN = FieldFacetStrategy::COLUMN_DOMAIN;
+  auto check = [&] {
+    for (std::string_view field : {"few_i", "many_i", "wide_i", "multi_is", "absent_i"}) {
+      bool exists = field != "absent_i", longPage = field == "few_i";
+      auto expect = [&](std::string_view facet, std::string_view query, bool remembered) {
+        SCOPED_TRACE(fmt::format("{} {} {}", field, facet, query));
+        auto counted = run(field, facet, query, COLUMN);
+        EXPECT_FALSE(counted.second);
+        auto got = run(field, facet, query, AUTO);
+        EXPECT_EQ(counted.first, got.first);
+        EXPECT_EQ(remembered && exists, got.second);
+      };
+      EXPECT_FALSE(run(field, R"("limit":10)", "", AUTO).second);
+      expect(R"("limit":10)", "", true);
+      expect(R"("limit":10)", "*:*", true);
+      // The missing count is known once a facet asked for it, and not lost again.
+      EXPECT_FALSE(run(field, R"("limit":3,"missing":true)", "", AUTO).second);
+      expect(R"("limit":3,"missing":true)", "", true);
+      expect(R"("limit":0,"missing":true)", "*:*", true);
+      expect(R"("limit":20,"mincount":3,"sum_other_counts":true)", "", true);
+      expect(R"j("limit":4,"ops":{"a":"avg(n_i)","n":{"field_facet":{"field":"n_i","limit":2}}})j", "", !longPage);  // inline with few values
+      expect(R"("limit":1024)", "", true);
+      expect(R"("limit":1025)", "", longPage);
+      expect(R"("limit":-1)", "", false);
+      expect(R"("limit":5,"sort":["count asc"])", "", false);
+      expect(R"("limit":5,"sort":["val desc"])", "", false);
+      expect(R"("limit":5,"selected":[1,2])", "*:*", false);
+      expect(R"("limit":10)", "body_t:half", false);
+    }
+  };
+  check();
+  // Every set of live documents has values of its own.
+  std::vector<std::string> gone;
+  for (int i = 0; i < 5000; i += 7) gone.push_back(std::to_string(i));
+  ASSERT_TRUE(helper.deleteByIds(gone, UpdateMessage::COMMIT).success);
+  check();
+  addSegment(5000, 6000);
+  check();
+  // Small readers count again.
+  topValuesMinDocs = 1 << 17;
+  addSegment(0, 1);
+  run("many_i", R"("limit":10)", "", AUTO);
+  EXPECT_FALSE(run("many_i", R"("limit":10)", "", AUTO).second);
+}
+
+// A failure elsewhere in the request drops the unstarted ranges of a facet's
+// count. What was counted by then must not be remembered.
+TEST_F(SearchEngineTest, cancelledFacetCountIsNotRemembered) {
+  SearchOverridesGuard guard(segmentPartDocs, topValuesMinDocs, forcedFieldFacetStrategy);
+  segmentPartDocs = 64;
+  topValuesMinDocs = 0;
+  FanoutLoadGuard load;
+  FanoutGrainGuard grain(1);
+  oneapi::tbb::global_control width(oneapi::tbb::global_control::max_allowed_parallelism, 8);
+  CollectionHelper helper("cancelled_facet");
+  std::vector<Doc> docs;
+  for (int64_t i = 0; i < 30001; i++) docs.push_back(flatdoc("id", std::to_string(i), "few_i", i % 7));
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+
+  auto run = [&](std::string_view more, int32_t maxParallel) {
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(fmt::format(R"j({{"ops":{{"f":{{"field_facet":{{"field":"few_i"}}}}{}}}}})j", more),
+        req->rawRequest(), req->mr);
+    req->collection("cancelled_facet").execute(maxParallel);
+    return req->ok() ? std::string(renderSearchResponseBody(req->responses[0]->proto)) : req->errorMsg();
+  };
+  std::atomic<bool> cancelled = false, entered = false;
+  auto waitFor = [](auto&& done) {
+    auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!done() && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+    return done();
+  };
+  Signal::listen("searchRootChildStart", [&](void* calc, void*, void*) -> void* {
+    if (static_cast<SearchOp::Calculator*>(calc)->getOp().name == "bad") {
+      waitFor([&] { return entered.load(); });
+      throw RequestError("sibling failed");
+    }
+    entered = true;
+    cancelled = waitFor([] { return oneapi::tbb::is_current_task_group_canceling(); });
+    return nullptr;
+  });
+  auto failed = run(R"j(,"bad":{"top_docs":{"query":{"all":true}}})j", -1);
+  Signal::unlisten("searchRootChildStart");
+  EXPECT_NE(std::string::npos, failed.find("sibling failed")) << failed;
+  EXPECT_TRUE(cancelled);
+  auto next = run("", 1);
+  forcedFieldFacetStrategy = FieldFacetStrategy::COLUMN_DOMAIN;
+  auto counted = run("", 1);
+  auto buckets = [](const std::string& body) {
+    glz::generic_sorted_u64 json;
+    EXPECT_FALSE(glz::read_json(json, body));
+    return glz::write_json(json["ops"]).value();
+  };
+  EXPECT_EQ(buckets(counted), buckets(next));
+}
+
 // A large segment's counts, domains and metrics are taken in document ranges.
 // No mode may change a result, and counts must equal the unsplit ones.
 TEST_F(SearchEngineTest, segmentRangesNeverChangeResults) {

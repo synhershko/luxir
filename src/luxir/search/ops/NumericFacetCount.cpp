@@ -3,6 +3,7 @@
 
 #include "FacetOp.h"
 #include "FieldFacetPlanning.h"
+#include "luxir/store/ReadScopeBinding.h"
 
 namespace luxir {
 namespace {
@@ -217,6 +218,9 @@ void IntFacetReq::Calc::countColumnParts(FanoutScope& tg, MergeableIntFacet& dat
         [&](size_t) { return FanoutSize{1, 0}; }, makeTask);
     scope.join();
   }
+  // A cancelled request drops parts without join() throwing, and the reader may
+  // remember these counts.
+  pollReadRequest();
   std::unique_ptr<MergeableIntFacet> rest(others.obtain());
   addCounts(data, *rest);
 }
@@ -299,6 +303,31 @@ void IntFacetReq::Calc::countSegment(FanoutScope* tg, MergeableIntFacet& data, i
     return;
   }
   countColumn(data, segnum, domain, {});
+}
+
+void IntFacetReq::Calc::rememberCounts(const MergeableIntFacet& merged) {
+  // 16 KB a field. Longer pages are counted.
+  constexpr size_t MAX_VALUES = 1024;
+  auto& facet = thisOp();
+  if (facet.reader.liveDocs() < topValuesMinDocs) return;
+  auto kept = facet.reader.topValues(facet.segInfos.name());
+  if (kept && (kept->missing || !facet.missing)) return;
+  TopTermsBuilder builder(0, MAX_VALUES);
+  int64_t total = 0;
+  auto add = [&](int64_t value, int64_t count) {
+    builder.add(value, count);
+    total += count;
+  };
+  if (auto* hash = std::get_if<MergeableIntFacet::IntHash>(&merged.counts)) {
+    for (auto [value, count] : *hash) add(value, count);
+  } else if (auto* counts = std::get_if<MergeableIntFacet::CountVector>(&merged.counts)) {
+    for (size_t i = 0; i < counts->size(); i++) add((int64_t)((uint64_t)merged.minValue + i), (*counts)[i]);
+  }
+  auto values = std::make_shared<IndexReader::TopValues>(builder.finish());
+  values->total = total;
+  // Counting from the term dictionary skips the missing count unless asked.
+  if (facet.missing) values->missing = merged.missing_num;
+  facet.reader.rememberTopValues(facet.segInfos.name(), std::move(values));
 }
 
 void IntFacetReq::Calc::countColumn(MergeableIntFacet& data, int32_t segnum, DocSet* domain,

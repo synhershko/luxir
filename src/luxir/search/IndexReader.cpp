@@ -1407,6 +1407,30 @@ std::shared_ptr<OrdMap> IndexReader::getOrdMap(std::string_view name) {
   });
 }
 
+IndexReader::TopValues::TopValues(TopTerms top) : top(std::move(top)) {
+  fieldMetadataMemory.nameBytes.fetch_add(allocatedBytes(), std::memory_order_relaxed);
+}
+
+IndexReader::TopValues::~TopValues() {
+  fieldMetadataMemory.nameBytes.fetch_sub(allocatedBytes(), std::memory_order_relaxed);
+}
+
+size_t IndexReader::TopValues::allocatedBytes() const {
+  return sizeof(TopValues) + top.entries.capacity() * sizeof(TopTerms::Entry);
+}
+
+std::shared_ptr<const IndexReader::TopValues> IndexReader::topValues(std::string_view physicalName) const {
+  std::lock_guard lock(space->topValuesMutex);
+  auto it = space->topValues.find(physicalName);
+  return it == space->topValues.end() ? nullptr : it->second;
+}
+
+void IndexReader::rememberTopValues(std::string_view physicalName, std::shared_ptr<const TopValues> values) const {
+  std::lock_guard lock(space->topValuesMutex);
+  auto& kept = space->topValues[std::string(physicalName)];
+  if (!kept || (!kept->missing && values->missing)) kept = std::move(values);
+}
+
 std::string_view IndexReader::FieldSegments::name() const noexcept {
   if (projection) return std::string_view(projection->packedName).substr(1);
   return entry ? std::string_view(entry->name) : std::string_view{};

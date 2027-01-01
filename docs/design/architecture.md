@@ -233,6 +233,12 @@ windows, avoiding repeated postings decoding.
 Whole-reader filter values own the warnings emitted while preparing their
 membership and replay them into each request that uses the value.
 
+A numeric field facet that counts every live document of a larger collection
+leaves its 1024 most frequent values with the reader, at most 16 KB a field. Later
+facets over all documents that ask for no more, highest counts first, read
+that list instead of the column. A commit that changes the documents starts
+over with a new reader, so the first such facet after it counts again.
+
 ## Vector search, natively integrated
 
 Vectors are stored as ordinary columns. Exact kNN scans the column;

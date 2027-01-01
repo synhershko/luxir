@@ -190,6 +190,9 @@ inline int32_t segmentPartDocs = 1 << 17;
 // most of the values, so with many of them the maps and their merge cost more
 // than the split saves.
 inline int32_t segmentPartMapValues = 1 << 14;
+// Readers with fewer live documents do not remember the top values of numeric
+// facets: counting them again is cheap.
+inline int64_t topValuesMinDocs = 1 << 17;
 // Force forEachIntColBatch to gather its batches with the doc walk.
 inline bool disableColumnBatchWalkForTests = false;
 

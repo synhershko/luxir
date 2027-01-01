@@ -361,6 +361,14 @@ public:
   void materialize();
 };
 
+// Whether domains, one a segment, hold every live document of the reader.
+inline bool coversLiveDocs(IndexReader& reader, std::span<const DomainHandle> domains) {
+  for (size_t i = 0; i < domains.size(); i++) {
+    if (!Query::isCanonicalCountDomain(reader.segments()[i], domains[i].get())) return false;
+  }
+  return true;
+}
+
 class SearchOp {
   std::vector<uint32_t> segmentStateRetentions;
 
@@ -800,6 +808,11 @@ public:
 
     // Extra cost, in documents, for a share's private accumulator and merge.
     virtual uint64_t fanoutStealUnits(int32_t segnum, uint64_t docs) { return 0; }
+
+    // Told before the first segment, and before wholeColumn, when every
+    // segment will be delivered with all of its live documents. A delivery
+    // without this call may still turn out to hold them all.
+    virtual void expectAllLiveDocs() {}
 
     // Whole-index delivery. domains[i] is the domain for reader segment i;
     // an empty span represents an empty index. The default implementation

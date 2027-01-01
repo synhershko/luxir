@@ -19,6 +19,7 @@
 #include "DocSet.h"
 #include "LiveDocsMemory.h"
 #include "Similarity.h"
+#include "TopTerms.h"
 #include "luxir/index/AuxInfo.h"
 #include "luxir/reader/AuxReader.h"
 #include "luxir/reader/OverlayKinds.h"
@@ -527,6 +528,22 @@ public:
     size_t bytes = 0;
   };
 
+  // The most frequent values of a numeric field over the live documents,
+  // remembered from a facet that counted all of them. An entry's ord is the
+  // value itself.
+  struct TopValues {
+    TopTerms top;
+    int64_t total = 0;                // the counts of all values, listed or not
+    std::optional<int64_t> missing;  // documents without a value, if counted
+
+    explicit TopValues(TopTerms top);
+    TopValues(const TopValues&) = delete;
+    TopValues& operator=(const TopValues&) = delete;
+    ~TopValues();
+    bool allListed() const { return top.unlistedBound == 0; }
+    size_t allocatedBytes() const;
+  };
+
 private:
   friend class ReaderManager;
   friend class FilterCache;
@@ -600,6 +617,10 @@ private:
     int64_t totalMaxDoc = 0;
     int64_t livedocs = 0;
     OnceFlag liveOnce;
+    // By physical field. Kept here, not in FieldNameEntry, whose entries
+    // outlive a publication that only deletes documents.
+    std::mutex topValuesMutex;
+    std::map<std::string, std::shared_ptr<const TopValues>, std::less<>> topValues;
 
     void buildFieldNameLists();
     std::span<const ProjectableField> projectableFields() {
@@ -872,6 +893,12 @@ public:
   size_t warm(std::span<const std::string_view> dataFields = {}, bool allData = false);
 
   std::shared_ptr<OrdMap> getOrdMap(std::string_view name);
+
+  // The remembered top values of a numeric field, or null.
+  std::shared_ptr<const TopValues> topValues(std::string_view physicalName) const;
+  // Remembers them for this set of live documents. Kept ones are replaced only
+  // by ones that also know the missing count.
+  void rememberTopValues(std::string_view physicalName, std::shared_ptr<const TopValues> values) const;
 
   // This reader's segment `segId`, or null.
   const Segment* findSegment(uint64_t segId) const {

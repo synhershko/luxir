@@ -1742,6 +1742,13 @@ public:
           }
         }
       }
+      if (!subCalcs.empty() && !Structural && !op.collapse && op.weight != nullptr
+          && op.weight->matchesAllDocs() && op.weight->isConstantScoring() && op.filterWeights.empty()
+          && op.domainVariants.empty() && op.pins == nullptr && coversLiveDocs(*op.view, domains)) {
+        for (auto& calc : subCalcs) {
+          if (calc->getOp().inputDomain == nullptr) calc->expectAllLiveDocs();
+        }
+      }
       for (auto& calc : subCalcs) {
         if (auto column = calc->wholeColumn(); column.exists()) columns.push_back(column);
       }
