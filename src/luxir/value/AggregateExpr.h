@@ -183,6 +183,10 @@ struct AggregateStateOps {
       NumBlockZone bounds, uint64_t count, std::optional<__int128> sum);
   AccumulateColumnRange accumulateColumnRange = nullptr;
   InitProducer initProducer = nullptr;
+  // About the most a state given `values` values allocates outside its own
+  // bytes. Set for a state with destroy that takes keyed batches.
+  using MaxBytes = size_t (*)(int64_t values, std::span<const AggregateConstant> arguments);
+  MaxBytes maxBytes = nullptr;
   // The aggregate needs only how many values each document holds. A bare
   // column input then binds to its shape (BoundValueCounts), and every raw
   // input (point, batch, keyed) is a per-document value count, not a value.

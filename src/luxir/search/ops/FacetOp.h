@@ -585,6 +585,7 @@ public:
       return a;
     }
     ~MergeableFieldFacetInline() {
+      counts.destroyStates();
       for (auto* calc : inlineCalcs) {
         delete calc; // clean up the inline calculators
       }
@@ -1730,9 +1731,10 @@ public:
 
     // The returned buckets' metrics in one more pass over the facet's column,
     // keyed by bucket (addKeyedBatch), instead of a domain per bucket that
-    // each metric walks: for bare-column metrics and a column with one value
-    // per document. Documents of other buckets are left out of the batches, so
-    // the metric columns are read for the returned ones only.
+    // each metric walks: for bare-column metrics, distinct counts included,
+    // and a column with one value per document. Documents of other buckets are
+    // left out of the batches, so the metric columns are read for the returned
+    // ones only.
     bool foldResultChildren(std::span<const SelectedFacetBucket<int64_t>> buckets, bool postings) {
       auto& facet = thisOp();
       if (forcedFacetSubOpInline != FacetSubOpInlineMode::AUTO
@@ -1741,8 +1743,8 @@ public:
           || disableKeyedInlineBatchesForTests) return false;
       for (const auto& [name, child] : facet.subOps) {
         unused(name);
-        if (!child->canInlineInBucket()
-            || !(child->inlinesAsColumnBatch() || child->inlinesAsSegmentColumnBatch())) return false;
+        if (!child->foldsSelectedBuckets() && (!child->canInlineInBucket()
+            || !(child->inlinesAsColumnBatch() || child->inlinesAsSegmentColumnBatch()))) return false;
       }
       auto segments = facet.reader.segments();
       int64_t domainDocs = 0, selectedDocs = 0;
@@ -1763,7 +1765,21 @@ public:
       const bool direct = facet.useVector && width <= DIRECT_KEYS && selectedDocs >= domainDocs;
       const int64_t slots = direct ? width : (int64_t)buckets.size();
       // Each segment may hold a table until they merge. Where they do not fit,
-      // the bucket domains come in blocks that do.
+      // the bucket domains come in blocks that do. So do states that allocate
+      // memory (foldsSelectedBuckets) past what a parallel block may bind.
+      const int64_t tables = std::max<int64_t>(1, (int64_t)input.size());
+      size_t stateBytes = 0;
+      for (const auto& [name, child] : facet.subOps) {
+        unused(name);
+        if (!child->foldsSelectedBuckets()) continue;
+        for (const auto& bucket : buckets) {
+          stateBytes = saturatingAdd(stateBytes, saturatingMultiply((size_t)tables,
+              child->inlineStateBytes((bucket.count + tables - 1) / tables)));
+        }
+      }
+      if (stateBytes > FacetBucketBlockExecutor::BINDING_BYTES * FacetBucketBlockExecutor::PARALLEL_STATE_FACTOR) {
+        return false;
+      }
       auto& tracker = facet.req.memoryTracker;
       if (tracker.ceiling() != 0) {
         size_t stride = sizeof(int64_t);
@@ -1771,7 +1787,8 @@ public:
           unused(name);
           stride = saturatingAdd(stride, child->inlineEntryBytes());
         }
-        size_t bytes = saturatingMultiply(FacetEntryTable::residentBytes(stride, slots), std::max<size_t>(1, input.size()));
+        size_t bytes = saturatingAdd(stateBytes,
+            saturatingMultiply(FacetEntryTable::residentBytes(stride, slots), (size_t)tables));
         if (bytes > (tracker.ceiling() - std::min(tracker.ceiling(), tracker.bytes())) / 2) return false;
       }
 
@@ -1805,6 +1822,9 @@ public:
       folds.setOrdered();
       auto foldSegment = [&](size_t segnum) {
         Signal::emit("facetFoldSegment");
+        if (auto* stats = facetBucketFanoutStatsForTests) {
+          stats->columnPasses.fetch_add(1, std::memory_order_relaxed);
+        }
         folds.contribute(segnum, [&](MergeableFieldFacetInline& data) {
           DocSet* domain = input[segnum].get();
           typename FieldFacetReq::Calc::InlineSegmentScope scope(data.inlineCalcs, (int32_t)segnum);

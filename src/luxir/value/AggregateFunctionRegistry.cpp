@@ -1195,6 +1195,10 @@ BucketScalar finishOrdinalCardinality(const void* source,
   return BucketScalar::integer(state.sketch == nullptr ? 0 : state.sketch->estimate());
 }
 
+size_t cardinalityBytes(int64_t values, std::span<const AggregateConstant> arguments) {
+  return HyperLogLog::maxBytes(values, cardinalityThreshold(arguments));
+}
+
 ResolvedAggregate resolveCardinality(
     const ValueNode* input, std::span<AggregateConstant> arguments) {
   validateCardinality(input, arguments, "cardinality");
@@ -1205,6 +1209,8 @@ ResolvedAggregate resolveCardinality(
       addSketchRaw<HyperLogLog, cardinalityThreshold>,
       addSketchRawBatch<HyperLogLog, cardinalityThreshold>, mergeCardinality, finishCardinality};
   ops.destroy = destroySketch<HyperLogLog>;
+  ops.accumulateKeyedRawBatch = addKeyedRaw<addSketchRaw<HyperLogLog, cardinalityThreshold>>;
+  ops.maxBytes = cardinalityBytes;
   if (input->type == ValueType::COLUMN_ONLY) {
     ops = {sizeof(SketchState<OrdinalCardinality>), initSketch<OrdinalCardinality>,
         addSketch<OrdinalCardinality, cardinalityThreshold>,

@@ -449,6 +449,16 @@ public:
   // in: a count pass may fold the op without knowing what the segments hold.
   virtual bool inlinesAsSegmentColumnBatch() const { return false; }
 
+  // Whether this op's inline calculator may fold the buckets a facet returns,
+  // in keyed batches, though its states allocate memory of their own and so
+  // stay out of count passes, which hold one for every value.
+  virtual bool foldsSelectedBuckets() const { return false; }
+  // About the most one such state given `values` values allocates.
+  virtual size_t inlineStateBytes(int64_t values) const {
+    unused(values);
+    return 0;
+  }
+
   // Packed state size belongs to the resolved plan, so scheduling can budget
   // inline buckets without constructing their runtime calculators.
   virtual uint32_t inlineEntryBytes() const { return 0; }
@@ -848,6 +858,11 @@ public:
     // values through `columns`.
     virtual bool acceptsKeyedBatches() const { return false; }
     virtual void initEntry(void* entry) { unused(entry); }
+    // Whether a state holds memory that destroyEntry frees. The table then
+    // initializes every state of an entry (initEntry) before it updates or
+    // merges one, and destroys them all.
+    virtual bool ownsMemory() const { return false; }
+    virtual void destroyEntry(void* entry) noexcept { unused(entry); }
     // A dense table: one entry per key, `states` pointing at key 0's state
     // for this calculator and `stride` apart; docs[i] goes to keys[i].
     virtual void updateKeyedBatch(char* states, size_t stride,
@@ -946,6 +961,8 @@ class KeyedAggregateTable {
   size_t stride = HEADER_BYTES;
   int64_t keySpaceSize = 0;
   Rep rep = Rep::UNINITIALIZED;
+  // Some calculator's states hold memory (InlineCalculator::ownsMemory).
+  bool ownsMemory = false;
 
   void charge(size_t bytes) {
     if (bytes != 0) tracker->charge(bytes, BREAKER, chargeDetail);
@@ -1047,7 +1064,14 @@ class KeyedAggregateTable {
     return sparseFirstTouch(key);
   }
 
+  LUXIR_NOINLINE void insertOwningEntry(char* entry, int32_t docid) {
+    storeUnaligned<int64_t>(entry, 0);
+    initCalcStates(entry);
+    updateEntry(entry, docid);
+  }
+
   void LUXIR_INLINE insertEntry(char* entry, int32_t docid) {
+    if (ownsMemory) [[unlikely]] return insertOwningEntry(entry, docid);
     storeUnaligned<int64_t>(entry, 1);
     if constexpr (Payload::BYTES != 0) payload.insert(entry + sizeof(int64_t), docid);
     char* ptr = entry + HEADER_BYTES;
@@ -1078,6 +1102,12 @@ class KeyedAggregateTable {
   }
 
   void mergeNewEntry(char* target, char* from, KeyedAggregateTable& other) {
+    if (ownsMemory) {
+      storeUnaligned<int64_t>(target, 0);
+      initCalcStates(target);
+      mergeEntry(target, from, other);
+      return;
+    }
     storeUnaligned<int64_t>(target, loadUnaligned<int64_t>(from));
     if constexpr (Payload::BYTES != 0) payload.mergeNew(target + sizeof(int64_t),
         from + sizeof(int64_t), other.payload);
@@ -1141,6 +1171,7 @@ public:
     for (auto* calc : calcs) {
       uint32_t bytes = calc->getOp().inlineEntryBytes();
       calcEntryBytes.push_back(bytes);
+      ownsMemory = ownsMemory || calc->ownsMemory();
       if (bytes > std::numeric_limits<size_t>::max() - stride) {
         tracker->chargeOverflow(BREAKER, chargeDetail);
       }
@@ -1422,6 +1453,20 @@ public:
     if (emptySlot) {
       for (auto* calc : calcs) calc->finalizeEmpty();
     }
+  }
+
+  // Frees what the states hold, while the calculators still exist. The table
+  // is not used after.
+  void destroyStates() noexcept {
+    if (!std::exchange(ownsMemory, false)) return;
+    forEachEntry([&](KeyArg key, char* entry) {
+      unused(key);
+      char* ptr = entry + HEADER_BYTES;
+      for (size_t i = 0; i < calcs.size(); i++) {
+        calcs[i]->destroyEntry(ptr);
+        ptr += calcEntryBytes[i];
+      }
+    });
   }
 
   bool contains(KeyArg key) {

@@ -62,6 +62,16 @@ public:
     return x;
   }
 
+  // About the most a sketch given `values` values allocates at once, which is
+  // while its exact set grows or turns into registers: 31 bytes per hash as
+  // the set rehashes.
+  static size_t maxBytes(int64_t values, int64_t threshold) {
+    size_t hashes = (size_t)std::clamp<int64_t>(values, 0, threshold + 1);
+    size_t largest = std::bit_ceil(((size_t)threshold + 1) * 8 / (7 * 15) + 1) * 204;
+    return sizeof(HyperLogLog) + 320 + std::min(32 * hashes, largest)
+        + (values > threshold ? (size_t)1 << precisionForThreshold(threshold) : 0);
+  }
+
   explicit HyperLogLog(int64_t threshold = DEFAULT_PRECISION_THRESHOLD,
                        std::pmr::memory_resource* resource = std::pmr::get_default_resource())
       : threshold(threshold), precision(precisionForThreshold(threshold)),

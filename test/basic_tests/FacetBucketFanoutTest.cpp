@@ -418,4 +418,96 @@ TEST_F(FacetBucketFanoutTest, failingSiblingStopsJointBlock) {
   }
 }
 
+// Distinct counts of numeric columns under an int facet take one more pass
+// over its column per segment, whatever the number of buckets, and answer what
+// the bucket domains do: exact sets and registers, integers and doubles, a
+// column some documents miss, and plain metrics beside them.
+TEST_F(FacetBucketFanoutTest, distinctCountsUnderIntFacetTakeOnePass) {
+  for (int segment = 0; segment < 2; segment++) {
+    std::vector<Doc> docs;
+    for (int i = 0; i < 3000 + segment; i++) {
+      int n = segment * 3000 + i;
+      Doc doc = flatdoc("id", "k" + std::to_string(n), "near_i", n * 7 % 500,
+          "far_i", (int64_t)(n * 7 % 500) * 1000003, "v_i", n * 31 % 1999, "v_d", (double)(n % 701) / 7);
+      if (n % 3 != 0) doc.push_back(NameVal{"some_i", (int64_t)(n % 211)});
+      docs.push_back(std::move(doc));
+    }
+    helper.indexAll(docs, UpdateMessage::COMMIT);
+  }
+  helper.deleteByIds({"k1", "k700", "k3500"}, UpdateMessage::COMMIT);
+  constexpr size_t PASSES = SEGMENTS + 2;
+  SearchOverridesGuard feeds(forcedFacetFeedStrategy);
+  for (std::string field : {"near_i", "far_i"}) {
+    for (std::string query : {"", R"j("query":"v_i:[0 TO 1500]",)j"}) {
+      for (std::string limit : {"1", "10", "-1"}) {
+        for (std::string metrics : {R"j("c":"cardinality(v_i)")j", R"j("c":"cardinality(v_i,4)")j",
+                 R"j("c":"cardinality(v_d)","e":"cardinality(some_i,2)","s":"sum(v_i)","n":"value_count(some_i)")j",
+                 R"j("r":"cardinality(v_i) / value_count(v_i)")j"}) {
+          std::string json = "{" + query + R"j("ops":{"f":{"field_facet":{"field":")j" + field
+              + R"j(","limit":)j" + limit + R"j(,"ops":{)j" + metrics + "}}}}}";
+          SCOPED_TRACE(json);
+          forcedFacetFeedStrategy = FacetFeedStrategy::BUCKET_DOMAINS;
+          std::string domains = run(json, 1);
+          forcedFacetFeedStrategy = FacetFeedStrategy::AUTO;
+          for (int parallel : {1, -1, 0}) {
+            stats.columnPasses = 0;
+            EXPECT_EQ(domains, run(json, parallel));
+            if (limit == "-1") {
+              EXPECT_EQ(PASSES, stats.columnPasses.load());
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// States that may not fit the request leave the metric to the bucket domains,
+// with the same answer, and a request that fails frees what they held.
+TEST_F(FacetBucketFanoutTest, foldedDistinctCountsRespectRequestMemory) {
+  std::string json = R"j({"ops":{"f":{"field_facet":{"field":"t_i","limit":-1,)j"
+      R"j("ops":{"c":"cardinality(id_i,2000)"}}}}})j";
+  std::vector<Doc> docs;
+  for (int i = 0; i < 6000; i++) docs.push_back(flatdoc("id", "m" + std::to_string(i), "t_i", i % 7, "id_i", i));
+  helper.indexAll(docs, UpdateMessage::COMMIT);
+  std::string want = run(json, 1);
+  size_t folded = 0, fellBack = 0, failed = 0;
+  for (size_t ceiling = 1 << 24; ceiling > 1024; ceiling = ceiling * 3 / 4) {
+    SCOPED_TRACE(ceiling);
+    forcedRequestMemoryMaxBytes = ceiling;
+    for (int parallel : {1, -1}) {
+      stats.columnPasses = 0;
+      auto req = localReq(helper.getSearchEngine());
+      parseQueryRequest(json, req->rawRequest(), req->mr);
+      req->collection("main");
+      req->execute(parallel);
+      EXPECT_EQ(0u, req->memoryTracker.bytes());
+      if (!req->ok()) {
+        EXPECT_EQ("request_memory_exceeded", req->errorCode()) << req->errorMsg();
+        failed++;
+        continue;
+      }
+      EXPECT_EQ(want, renderSearchResponseBody(req->responses[0]->proto));
+      (stats.columnPasses == SEGMENTS + 1 ? folded : fellBack)++;
+    }
+  }
+  EXPECT_GT(folded, 0u);
+  EXPECT_GT(fellBack, 0u);
+  EXPECT_GT(failed, 0u);
+
+  // A fold that fails after some segments frees their states too.
+  forcedRequestMemoryMaxBytes = 0;
+  std::atomic<int> segments{0};
+  Signal::listen("facetFoldSegment", [&](void*, void*, void*) -> void* {
+    if (segments.fetch_add(1) == SEGMENTS) throw RequestError("fold failed");
+    return nullptr;
+  });
+  auto unlisten = scope_guard([] { Signal::unlisten("facetFoldSegment"); });
+  for (int parallel : {1, -1}) {
+    segments = 0;
+    EXPECT_NE(std::string::npos, run(json, parallel, false).find("fold failed"));
+    EXPECT_EQ(0u, retained);
+  }
+}
+
 }  // namespace

@@ -979,6 +979,8 @@ public:
     };
     std::vector<BoundAggregateInput> bindings;
     std::vector<KeyedRead> keyedReads;
+    // What the states allocate (ownsMemory).
+    std::optional<RequestMemResource> stateResource;
     RequestMemResource finalizedResource;
     std::pmr::vector<__int128> finalizedValues;
     std::pmr::vector<double> finalizedDoubles;
@@ -1000,6 +1002,8 @@ public:
       assert(denseFacetState == nullptr);
       return AggregateStateView(thisOp().aggregate, entry);
     }
+
+    void initState(void* entry) { state(entry).init(stateResource ? &*stateResource : nullptr); }
 
     BucketScalar finishState(void* entry, int64_t count) {
       BucketScalar result;
@@ -1099,10 +1103,13 @@ public:
           denseFacetState(static_cast<ExprStatsOp&>(op).denseFacetState),
           resultType(static_cast<ExprStatsOp&>(op).aggregate.root().type),
           entryBytes(op.inlineEntryBytes()),
-          keyedBatches(static_cast<ExprStatsOp&>(op).inlinesAsColumnBatch()
+          keyedBatches((op.inlinesAsColumnBatch() || op.foldsSelectedBuckets())
               && (denseFacetState == nullptr
                   || denseFacetState->accumulateKeyedRawBatch != nullptr)),
           segmentKeyedBatches(keyedBatches) {
+      if (thisOp().aggregate.hasIndirectStates) {
+        stateResource.emplace(op.req.memoryTracker, fmt::format("metric '{}'", op.name), FACET_STATE_BREAKER);
+      }
       if (inlineAggregateStatsForTests != nullptr) {
         inlineAggregateStatsForTests->stateBytesPerBucket.store(
             entryBytes, std::memory_order_relaxed);
@@ -1121,7 +1128,7 @@ public:
       if (denseFacetState != nullptr) {
         denseFacetState->init(entry);
       } else {
-        state(entry).init();
+        initState(entry);
       }
       if (denseFacetState != nullptr) addDenseDoc(entry, docid);
       else addGenericDoc(entry, docid);
@@ -1138,9 +1145,12 @@ public:
       if (denseFacetState != nullptr) {
         denseFacetState->init(entry);
       } else {
-        state(entry).init();
+        initState(entry);
       }
     }
+
+    bool ownsMemory() const override { return stateResource.has_value(); }
+    void destroyEntry(void* entry) noexcept override { state(entry).destroy(); }
 
     void failState(void* entry) {
       if (denseFacetState != nullptr) {
@@ -1301,7 +1311,7 @@ public:
         denseFacetState->init(target);
         denseFacetState->merge(target, from);
       } else {
-        state(target).init();
+        initState(target);
         state(target).merge(state(from));
       }
     }
@@ -1778,7 +1788,7 @@ public:
   InlineCalculator* createInlineCalculator(
       Calculator* parent, int64_t slot = -1,
       int64_t numSlots = -1) override {
-    assert(canInline());
+    assert(canInline() || foldsSelectedBuckets());
     return new InlineCalc(*this, parent, slot, numSlots);
   }
 
@@ -1835,6 +1845,30 @@ public:
       }
       return false;
     });
+  }
+
+  // Distinct counts of bare columns, alone or in an expression with other
+  // aggregates of bare columns, all merging exactly.
+  bool foldsSelectedBuckets() const override {
+    return aggregate.hasIndirectStates && inputDomain == nullptr && bucketDomain == nullptr
+        && !producerLeader && members.empty() && aggregate.root().type != BucketValueType::BYTES
+        && std::ranges::all_of(aggregate.producers, [](const AggregateProducer& producer) {
+      const AggregateStateOps& state = producer.resolved.state;
+      if (state.destroy != nullptr ? state.maxBytes == nullptr : !state.inlineCapable) return false;
+      return state.accumulateKeyedRawBatch != nullptr && state.accumulateRawPoint != nullptr
+          && mergesExactly(producer)
+          && (producer.countsColumnValues() || sharedRead(producer) != ColumnRead::NONE);
+    });
+  }
+
+  size_t inlineStateBytes(int64_t values) const override {
+    size_t bytes = 0;
+    for (const AggregateProducer& producer : aggregate.producers) {
+      if (auto maxBytes = producer.resolved.state.maxBytes) {
+        bytes = saturatingAdd(bytes, maxBytes(values, producer.arguments));
+      }
+    }
+    return bytes;
   }
 
   uint32_t inlineEntryBytes() const override {

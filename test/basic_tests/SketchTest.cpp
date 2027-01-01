@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <memory_resource>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -37,6 +38,30 @@ TEST(HyperLogLog, ExactBelowThreshold) {
   EXPECT_EQ(1000, sketch.estimate());
   sketch.add(HyperLogLog::mix(1000));
   EXPECT_TRUE(sketch.dense());
+}
+
+TEST(HyperLogLog, MaxBytesBoundsAllocation) {
+  struct Peak final : std::pmr::memory_resource {
+    size_t bytes = 0, peak = 0;
+    void* do_allocate(size_t n, size_t align) override {
+      peak = std::max(peak, bytes += n);
+      return std::pmr::new_delete_resource()->allocate(n, align);
+    }
+    void do_deallocate(void* p, size_t n, size_t align) override {
+      bytes -= n;
+      std::pmr::new_delete_resource()->deallocate(p, n, align);
+    }
+    bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
+  };
+  for (int64_t threshold : {0, 20, 3000, 40000}) {
+    Peak memory;
+    HyperLogLog sketch(threshold, &memory);
+    for (int64_t n = 1; n <= threshold + 10; n++) {
+      sketch.add(HyperLogLog::mix((uint64_t)n));
+      ASSERT_LE(memory.peak, HyperLogLog::maxBytes(n, threshold)) << threshold << " " << n;
+    }
+    EXPECT_LT(HyperLogLog::maxBytes(1 << 30, threshold), 2 * memory.peak + 1024);
+  }
 }
 
 TEST(HyperLogLog, DenseErrorWithinBounds) {

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <map>
 #include <numeric>
@@ -450,5 +451,91 @@ LUXIR_BENCHMARK_CAPTURE(BM_SketchAggregate, filtered_size_9_cardinality_user, 15
 LUXIR_BENCHMARK_CAPTURE(BM_SketchAggregate, filtered_size_49_cardinality_user, 16);
 LUXIR_BENCHMARK_CAPTURE(BM_SketchAggregate, filtered_size_49_cardinality_id, 17);
 LUXIR_BENCHMARK_CAPTURE(BM_SketchAggregate, facet_size_percentile_99, 18);
+
+// Distinct users under an int facet of 3313 values, the first few of which
+// hold most of the documents, in one or two segments: the returned buckets
+// folded in one pass, or, with `domains`, from a doc set per bucket.
+void BM_IntFacetCardinality(benchmark::State& state, int32_t segments, int64_t limit, bool domains) {
+  const std::string collection = "int_facet_cardinality_bm_" + std::to_string(segments);
+  CollectionHelper helper{collection};
+  const int64_t numDocs = unit_tests ? LuxirTest::scaleTestWork(800) : 5470000;
+  std::vector<int32_t> shape;
+  for (int32_t i = 0; i < segments; i++) {
+    shape.push_back((int32_t)(numDocs * (i + 1) / segments - numDocs * i / segments));
+  }
+  if (!helper.indexMatchesShape(shape)) {
+    auto& node = helper.getNode();
+    node.deleteCollection(collection);
+    helper = CollectionHelper(node, collection);
+    auto writer = helper.getIndexWriter();
+    writer->setMergeFactor(1000);
+    std::mt19937_64 random(59);
+    std::uniform_real_distribution<double> regions(0, 1);
+    std::uniform_int_distribution<int64_t> users(0, 999999);
+    for (int32_t docs : shape) {
+      auto& inv = writer->obtainInverter();
+      auto& region = inv.getIndexHandler("region_i");
+      auto& user = inv.getIndexHandler("user_i");
+      for (int32_t i = 0; i < docs; i++) {
+        inv.startDoc();
+        region.index(inv, (int64_t)(3313 * std::pow(regions(random), 3)));
+        user.index(inv, users(random));
+        inv.finishDoc();
+      }
+      writer->releaseInverter(inv, true);
+      helper.commit();
+    }
+  }
+  const std::string json = R"json({"ops":{"f":{"field_facet":{"field":"region_i","limit":)json"
+      + std::to_string(limit) + R"json(,"ops":{"c":"cardinality(user_i)"}}}}})json";
+  FacetBucketFanoutStats stats;
+  SearchOverridesGuard guard(forcedFacetFeedStrategy, facetBucketFanoutStatsForTests);
+  facetBucketFanoutStatsForTests = &stats;
+  auto run = [&](bool bucketDomains) {
+    forcedFacetFeedStrategy = bucketDomains ? FacetFeedStrategy::BUCKET_DOMAINS : FacetFeedStrategy::AUTO;
+    auto req = localReq(helper.getSearchEngine());
+    parseQueryRequest(json, req->rawRequest(), req->mr);
+    req->collection(collection);
+    req->execute(0);
+    return req;
+  };
+  size_t passes = 0, peakBytes = 0;
+  {
+    auto other = run(!domains);
+    ASSERT_TRUE(other->ok()) << other->errorMsg();
+    stats.columnPasses = 0;
+    auto req = run(domains);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    passes = stats.columnPasses;
+    peakBytes = req->memoryTracker.peak();
+    ASSERT_EQ(renderSearchResponseBody(other->responses[0]->proto),
+              renderSearchResponseBody(req->responses[0]->proto));
+  }
+  for (auto _ : state) {
+    auto req = run(domains);
+    ASSERT_TRUE(req->ok()) << req->errorMsg();
+    benchmark::DoNotOptimize(req->responses[0]->proto);
+  }
+  state.counters["column_passes"] = (double)passes;
+  state.counters["peak_bytes"] = (double)peakBytes;
+  state.SetItemsProcessed((int64_t)state.iterations() * numDocs);
+}
+
+LUXIR_BENCHMARK_CAPTURE(BM_IntFacetCardinality, seg1_10, 1, 10, false);
+LUXIR_BENCHMARK_CAPTURE(BM_IntFacetCardinality, seg1_10_domains, 1, 10, true);
+LUXIR_BENCHMARK_CAPTURE(BM_IntFacetCardinality, seg1_100, 1, 100, false);
+LUXIR_BENCHMARK_CAPTURE(BM_IntFacetCardinality, seg1_100_domains, 1, 100, true);
+LUXIR_BENCHMARK_CAPTURE(BM_IntFacetCardinality, seg1_1000, 1, 1000, false);
+LUXIR_BENCHMARK_CAPTURE(BM_IntFacetCardinality, seg1_1000_domains, 1, 1000, true);
+LUXIR_BENCHMARK_CAPTURE(BM_IntFacetCardinality, seg1_3313, 1, 3313, false);
+LUXIR_BENCHMARK_CAPTURE(BM_IntFacetCardinality, seg1_3313_domains, 1, 3313, true);
+LUXIR_BENCHMARK_CAPTURE(BM_IntFacetCardinality, seg2_10, 2, 10, false);
+LUXIR_BENCHMARK_CAPTURE(BM_IntFacetCardinality, seg2_10_domains, 2, 10, true);
+LUXIR_BENCHMARK_CAPTURE(BM_IntFacetCardinality, seg2_100, 2, 100, false);
+LUXIR_BENCHMARK_CAPTURE(BM_IntFacetCardinality, seg2_100_domains, 2, 100, true);
+LUXIR_BENCHMARK_CAPTURE(BM_IntFacetCardinality, seg2_1000, 2, 1000, false);
+LUXIR_BENCHMARK_CAPTURE(BM_IntFacetCardinality, seg2_1000_domains, 2, 1000, true);
+LUXIR_BENCHMARK_CAPTURE(BM_IntFacetCardinality, seg2_3313, 2, 3313, false);
+LUXIR_BENCHMARK_CAPTURE(BM_IntFacetCardinality, seg2_3313_domains, 2, 3313, true);
 
 } // namespace

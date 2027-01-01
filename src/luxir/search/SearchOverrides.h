@@ -108,7 +108,8 @@ inline FacetBucketFanout forcedFacetBucketFanout = [] {
 // Test observation of result-stage bucket blocks: fanned out by bucket
 // ranges or by segments, or kept serial because the memory budget had no
 // room for a second task, the domain bytes fan-outs charged, and the column
-// passes joint producers made (serial blocks included).
+// passes joint producers made (serial blocks included), or a fold of the
+// returned buckets in their place.
 struct FacetBucketFanoutStats {
   std::atomic<size_t> buckets{0};
   std::atomic<size_t> segments{0};
