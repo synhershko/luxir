@@ -443,8 +443,11 @@ void TopDocsReq::fillQueryTopNResponse(TopDocsReq::CalcBase& calc) {
       else calc.withRankedRows(*mergeableCollector, *mergeableCollector->groupScoreCollector, emit);
     } else if (mergeableCollector->useFieldSort) {
       auto& collector = *mergeableCollector->fieldCollector;
+      bool foundGte = collector.countStopped;
+      int64_t found = foundGte ? std::max(qr.requirements.countLimit, calc.foundComplete().value_or(0))
+          : collector.totalHits();
       calc.withRankedRows(*mergeableCollector, collector, [&](auto& rows) {
-        emitRanking(rows.sort(), collector.totalHits(), false, false);
+        emitRanking(rows.sort(), found, foundGte, false);
       });
     } else {
       auto& collector = *mergeableCollector->scoreCollector;

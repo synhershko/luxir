@@ -186,6 +186,8 @@ public:
   };
 
   int64_t hitCount = 0;
+  // A bounded count passed its limit, so hitCount is not the whole count.
+  bool countStopped = false;
   int64_t topCount;
   // Slot storage (comparator values, EXPR slots) is grown on demand rather
   // than allocated for topCount up front.  Slots are minted densely in
@@ -472,6 +474,11 @@ public:
       rankedKeys = clauses[0].comparator->rankedKeys(primaryValues);
     }
     if (topCount > 0 && pq.size() == (size_t)topCount) setBottom();
+  }
+
+  // Whether the primary clause can offer bounds to skip by.
+  bool mayPrune() const {
+    return topCount > 0 && (clauses[0].comparator != nullptr || primaryPruner != nullptr);
   }
 
   // The docs a walk over the current segment expects to collect, which
@@ -1825,6 +1832,7 @@ public:
     // Self-merge would iterate a span that insert() can reallocate out from under us.
     assert(this != &other);
     hitCount += other.hitCount;
+    countStopped |= other.countStopped;
     needsSort = true;
 
     if constexpr (Collapsed) {
@@ -1860,6 +1868,7 @@ public:
   void reset() requires (!Collapsed) {
     pq.clear();
     hitCount = 0;
+    countStopped = false;
     needsSort = true;
     for (auto& clause : clauses) clause.resetCache();
   }

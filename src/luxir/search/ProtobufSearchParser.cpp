@@ -3224,6 +3224,11 @@ public:
     // holds the competitive threshold at lowest until countLimit hits.
     bool boundedCount = exactCountTopKShape
         && placement == TopDocsPlacement::ROOT_OP && requirements.isBounded();
+    // A field sort under a positive count_limit counts apart up to the limit.
+    bool boundedSortCount = placement == TopDocsPlacement::ROOT_OP
+        && parsedSorts.useFieldSort && collapse == nullptr && diversify == nullptr
+        && requirements.needRankedDocs && !requirements.needExactDomain
+        && requirements.isBounded() && topDocsReq.count_limit.value_or(0) > 0;
     bool splitPositionalRanking = requirements.needRankedDocs
         && (requirements.countLimit < 0 || requirements.needExactDomain)
         && collapse == nullptr && diversify == nullptr && !parsedSorts.useFieldSort
@@ -3271,6 +3276,7 @@ public:
             .exactCountTopKShape = exactCountTopKShape,
             .splitPositionalRanking = splitPositionalRanking,
             .boundedCount = boundedCount,
+            .boundedSortCount = boundedSortCount,
             .pureCountShape = pureCountShape,
             .estimateCount = estimateCount && !tryQuote,
             .quoteCountQuery = quoteCountQuery,

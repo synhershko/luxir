@@ -105,6 +105,8 @@ public:
     bool splitPositionalRanking;
     // The request is eligible for bounded root top-K counting.
     bool boundedCount;
+    // The request is eligible for a bounded count beside a field sort.
+    bool boundedSortCount;
     // The request can answer a count from whole membership.
     bool pureCountShape;
     // The request permits estimating the count.
@@ -249,6 +251,9 @@ public:
   // Unscored membership for a bounded count counted apart from ranking (see
   // boundedCountThenCollectTopK); null keeps the held-threshold collection.
   Query::Weight* boundedCountWeight = nullptr;
+  // A field sort counts apart up to the limit, so that it can skip documents
+  // (see countSortApart). It uses boundedCountWeight, or weight if that is null.
+  bool boundedSortCount = false;
   Query::Weight* stepCountWeight = nullptr;
   bool countLimitProven = false;
   // Of ListStep::words, if documents of the list may lack some (see ListFront). Unscored,
@@ -804,6 +809,7 @@ public:
       collectorMerger.destroyer = [](MergeableCollector* data) {
         delete data;
       };
+      if (op.boundedSortCount) boundedTotal.setLimit(op.requirements.countLimit);
       if (op.boundedCount && !op.tallies) {
         scoreAccumulator.holdUntilHits(op.requirements.countLimit, op.countLimitProven);
         boundedTotal.setLimit(op.requirements.countLimit);
@@ -1357,6 +1363,42 @@ public:
       return count;
     }
 
+    // Counts a segment for the bounded total, apart from ranking. Leaves count
+    // unset once the total passes the limit. False if only ranking should count.
+    bool countApart(MemPool& pool, IndexReader::Segment& seg, Query::Weight& weight,
+                    DocSet* filter, int64_t topCount, std::optional<int64_t>& count) {
+      if (boundedTotal.exceeded()) return true;
+      auto guard = pool.rewindScopeGuard();
+      auto* supplier = weight.scorerSupplier(pool, seg);
+      if (supplier == nullptr) {
+        count = 0;
+        return true;
+      }
+      Query::ScorerSupplier::BulkScorerContext context;
+      context.hitsRankedApart = topCount;
+      auto plan = supplier->planBulk(Query::ScorerSupplier::BulkUse::COUNT_WINDOWS, context);
+      // Candidate-by-candidate verification would be repeated by ranking.
+      // Count while ranking unless counting has a bulk membership plan.
+      if (plan.available != Query::ScorerSupplier::BulkAnswer::YES) return false;
+      auto* bulk = supplier->buildBulk(pool, plan);
+      if (bulk == nullptr) return false;
+      count = countBounded(seg, filter, *bulk);
+      return true;
+    }
+
+    // The same for a field sort, which then skips documents as if nothing was
+    // counted. A segment that cannot pass the limit is counted by its sort.
+    bool countSortApart(MemPool& pool, IndexReader::Segment& seg, DocSet* domain,
+                        const auto& collector, std::optional<int64_t>& count) {
+      auto& op = thisOp();
+      if (!op.boundedSortCount || !collector.mayPrune() || disableFieldSortPruning
+          || requiresWholeIndexPrepare || !output.empty() || !op.domainVariants.empty()) return false;
+      if (op.countLimitProven || boundedTotal.exceeded()) return true;
+      auto& weight = op.boundedCountWeight ? *op.boundedCountWeight : *op.weight;
+      if (!boundedTotal.mayPass(weight.countShortcut(seg, domain).maxMatches)) return false;
+      return countApart(pool, seg, weight, domain, collector.topCount, count);
+    }
+
     // A bounded count apart from ranking: the count pass stops at the limit,
     // and ranking prunes from its first page. The total is exact unless it
     // passed the limit, which the emission reports as at least the limit.
@@ -1365,21 +1407,7 @@ public:
         Query::ScorerSupplier* rankingSupplier, DocSet* collectorFilter,
         auto& collector) {
       std::optional<int64_t> count;
-      if (!boundedTotal.exceeded()) {
-        auto guard = pool.rewindScopeGuard();
-        auto* countSupplier = thisOp().boundedCountWeight->scorerSupplier(pool, seg);
-        if (countSupplier == nullptr) return true;
-        Query::ScorerSupplier::BulkScorerContext context;
-        context.hitsRankedApart = collector.topCount;
-        auto plan = countSupplier->planBulk(
-            Query::ScorerSupplier::BulkUse::COUNT_WINDOWS, context);
-        // Candidate-by-candidate verification would be repeated by ranking.
-        // Keep the held pass unless counting has a bulk membership plan.
-        if (plan.available != Query::ScorerSupplier::BulkAnswer::YES) return false;
-        auto* bulk = countSupplier->buildBulk(pool, plan);
-        if (bulk == nullptr) return false;
-        count = countBounded(seg, collectorFilter, *bulk);
-      }
+      if (!countApart(pool, seg, *thisOp().boundedCountWeight, collectorFilter, collector.topCount, count)) return false;
       int64_t before = collector.totalHits();
       if (collector.topCount > 0 && (!count || *count > 0)) {
         rankTopK(pool, segnum, rankingSupplier, collectorFilter, collector,
@@ -2551,9 +2579,16 @@ public:
               && op.wholeMembershipPlan.isTopKCount();
           bool wholeFieldSortAvailable = wholeMembershipAvailable
               && op.wholeMembershipPlan.isFieldSort();
+          std::optional<int64_t> apartCount;
+          bool sortCountedApart = false;
+          if constexpr (!Collapsed) {
+            sortCountedApart = data->useFieldSort && !wholeMembershipAvailable
+                && countSortApart(poolGuard.pool(), seg, domain, *fieldCollector, apartCount);
+          }
+          bool sortNeedsCount = op.requirements.needsCount() && !sortCountedApart;
           // Pruning under a count needs the count from elsewhere, and a set
           // already in hand is the cheaper domain.
-          if (op.requirements.needsCount()
+          if (sortNeedsCount
               && (!wholeFieldSortAvailable || wholeMembershipResult.docs.get() != nullptr)) {
             rangeSortCard = 0;
           }
@@ -2777,7 +2812,7 @@ public:
               // exact cached domain.
               bool mustStreamForCompleteness =
                   (Collapsed && op.requirements.needsCount())
-                  || (op.requirements.needsCount() && !wholeFieldSortAvailable
+                  || (sortNeedsCount && !wholeFieldSortAvailable
                    && !routedExactDomain)
                   || builderPtr != nullptr;
               bool maySkipNoncompetitiveDocs =
@@ -3125,6 +3160,16 @@ public:
                           : routedProduction->domains[0].get()->card();
                 assert(exactCount >= collected);
                 data->addHits(exactCount - collected);
+              }
+              if constexpr (!Collapsed) {
+                if (apartCount) {
+                  assert(*apartCount >= fieldCollector->hitCount - fieldHitsBefore);
+                  fieldCollector->hitCount = fieldHitsBefore + *apartCount;
+                } else if (sortCountedApart) {
+                  fieldCollector->countStopped = true;
+                } else if (op.boundedSortCount) {
+                  boundedTotal.add(fieldCollector->hitCount - fieldHitsBefore);
+                }
               }
             } else {
               assert(op.weight != nullptr);

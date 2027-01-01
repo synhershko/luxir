@@ -149,7 +149,9 @@ counts until more than N are found, and ranking skips competitively from its
 first page. Otherwise one ranking pass holds competitive-score skipping until
 N matches have been counted. A list with uniform scores holds competitive-score
 skipping until N matches have been counted, or index statistics already prove
-at least N matches. If counting stops before the end, `found` is N and
+at least N matches. A field sort counts up to N apart from ranking where it
+can, and then skips documents that cannot reach the page as it does without a
+count. If counting stops before the end, `found` is N and
 `found_gte: true` marks it as a lower bound. Otherwise the count is exact and `found_gte` is
 omitted. An exact total is a valid answer even when it equals or exceeds N.
 Metadata and already-resident membership can supply an exact count without a
@@ -165,9 +167,10 @@ POST /collections/books/_search
 {"found": 10000, "found_gte": true, "docs": [...]}
 ```
 
-Lists with `ops`, `collapse`, or `diversify`, field sorts, nested lists, and
-`limit: 0` count-only requests retain exact counting for any nonzero
-`count_limit`, except that a list with only facets can stop early for an
+Field sorts do not estimate: `count_limit: -2` counts them exactly. Lists with
+`ops`, `collapse`, or `diversify`, nested lists, and `limit: 0` count-only
+requests retain exact counting for any nonzero `count_limit`, except that a
+list with only facets can stop early for an
 [open quote](query-reference.md#instant-query). Fusion also always supplies an exact count when requested.
 Values below -2 are rejected.
 

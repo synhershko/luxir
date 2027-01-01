@@ -373,6 +373,9 @@ void TopDocsReq::declareReads(ReadDeclarer& reads) const {
         && !preparation.estimateCount && !disableBoundedCountSplit) {
       reads.independentRoot(*query, planning, membership, {WeightRole::BOUNDED_COUNT});
     }
+    if (preparation.boundedSortCount && requestNeedsScores && !separateFilters && !disableBoundedCountSplit) {
+      reads.independentRoot(*query, planning, membership, {WeightRole::BOUNDED_COUNT});
+    }
   }
   if (preparation.withoutSelections.query)
     reads.independentRoot(*preparation.withoutSelections.query, planning, membership, {WeightRole::BOUNDED_COUNT});
@@ -775,7 +778,10 @@ void TopDocsReq::materialize() {
   provedDensitySegments = provedSegments;
   boundedCount = preparation.boundedCount && wholeMembershipWeight == nullptr
       && wholeMembershipUse == nullptr;
-  if (boundedCount && filterWeights.empty()) {
+  boundedSortCount = preparation.boundedSortCount && !disableBoundedCountSplit
+      && weight != nullptr && !weight->needsPrepare() && filterWeights.empty()
+      && topCount < view->maxDoc();
+  if ((boundedCount || boundedSortCount) && filterWeights.empty()) {
     int64_t minMatches = 0;
     for (auto& segment : view->segments()) {
       minMatches += weight->countShortcut(segment, nullptr).minimum();
@@ -784,24 +790,33 @@ void TopDocsReq::materialize() {
   }
   estimateCount = preparation.estimateCount && boundedCount;
   tallies = countsInRanking && !countLimitProven;
+  auto mayPassLimit = [&] {
+    int64_t remaining = requirements.countLimit;
+    for (auto& segment : view->segments()) {
+      // Metadata bounds may be loose, but a count that cannot pass the
+      // limit would only duplicate the exhaustive ranking pass.
+      auto bound = weight->countShortcut(segment, nullptr).maxMatches;
+      if (bound > remaining) return true;
+      remaining -= bound;
+    }
+    return false;
+  };
   // A bounded count that metadata does not settle is counted apart from
   // ranking: an unscored pass stops once the total passes the limit, and
   // ranking prunes from its first page instead of holding its threshold
   // until the limit is reached. Constant scoring keeps its windowed drain.
   if (boundedCount && !countLimitProven && !estimateCount && !tallies
       && !disableBoundedCountSplit && weight != nullptr && !weight->needsPrepare()
-      && weight->allowsPruning() && !weight->isConstantScoring()) {
-    int64_t remaining = requirements.countLimit;
-    for (auto& segment : view->segments()) {
-      // Metadata bounds may be loose, but a count that cannot pass the
-      // limit would only duplicate the held ranking pass.
-      auto bound = weight->countShortcut(segment, nullptr).maxMatches;
-      if (bound > remaining) {
-        boundedCountWeight = qcontext->createRootWeight(
-            *query, Query::membershipWeightFlags(requestFlags), {WeightRole::BOUNDED_COUNT});
-        break;
-      }
-      remaining -= bound;
+      && weight->allowsPruning() && !weight->isConstantScoring() && mayPassLimit()) {
+    boundedCountWeight = qcontext->createRootWeight(
+        *query, Query::membershipWeightFlags(requestFlags), {WeightRole::BOUNDED_COUNT});
+  }
+  if (boundedSortCount && !countLimitProven) {
+    boundedSortCount = mayPassLimit();
+    // An unscored sort's own weight counts as well.
+    if (boundedSortCount && weight->needsScores()) {
+      boundedCountWeight = qcontext->createRootWeight(
+          *query, Query::membershipWeightFlags(requestFlags), {WeightRole::BOUNDED_COUNT});
     }
   }
   if (preparation.withoutSelections.query) {

@@ -492,6 +492,11 @@ public:
     return counted.load(std::memory_order_relaxed) > limit;
   }
 
+  // Whether that many more hits would pass the limit.
+  bool mayPass(int64_t hits) const {
+    return hits > limit - counted.load(std::memory_order_relaxed);
+  }
+
   // Returns whether the total now passes the limit.
   bool add(int64_t hits) {
     return counted.fetch_add(hits, std::memory_order_relaxed) + hits > limit;

@@ -15,6 +15,7 @@
 #include "test/CollectionHelper.h"
 #include "test/LocalReq.h"
 #include "test/LuxirTest.h"
+#include "test/QueryBuild.h"
 #include "test/TestUtils.h"
 
 using namespace luxir;
@@ -286,7 +287,8 @@ TEST_F(BoundedCountTest, fewPostingsBesideAnExclusionAreReadOnce) {
 TEST_F(BoundedCountTest, exactFallbacksAndValidation) {
   std::string query = "body_w:beta OR body_w:gamma";
   for (std::string extra : {R"(,"ops":{"c":{"field_facet":{"field":"color_s"}}})",
-                            R"(,"sort":"n_i asc")", R"(,"limit":0)"}) {
+                            R"(,"sort":"n_i asc","collapse":{"field":"n_i"})",
+                            R"(,"sort":"n_i asc","limit":-1)", R"(,"limit":0)"}) {
     auto result = run(search(query, 10, extra), -1);
     EXPECT_EQ(1334, result->getMatchCount());
     EXPECT_FALSE(result->docList()->found_gte);
@@ -298,6 +300,75 @@ TEST_F(BoundedCountTest, exactFallbacksAndValidation) {
   bad->execute(1);
   EXPECT_FALSE(bad->ok());
   EXPECT_NE(std::string::npos, bad->errorMsg().find("count_limit must be >= -2"));
+}
+
+// A field sort keeps the hits and the order of an exact count, whatever the
+// limit, and its total is exact up to the limit.
+TEST_F(BoundedCountTest, fieldSortCountsApart) {
+  ASSERT_TRUE(CollectionHelper("bounded").deleteByIds({"0", "1", "2"}, UpdateMessage::COMMIT).success);
+  for (auto [query, count] : {std::pair{"body_w:beta OR body_w:gamma", 1332}, {"body_w:beta AND color_s:red", 333},
+                              {"body_w:alpha AND n_i:<1300", 1297}, {"body_w:beta AND body_w:missing", 0}}) {
+    for (std::string sort : {R"("n_i asc")", R"("n_i desc")", R"(["color_s asc","n_i desc"])", R"("id desc")",
+                             R"(["score desc","n_i asc"])"}) {
+      for (const char* page : {"", R"(,"offset":30,"pins":["7"])"}) {
+        std::string extra = R"(,"sort":)" + sort + page;
+        auto exact = run(search(query, -1, extra), 1);
+        for (int parallel : {1, -1}) {
+          for (int64_t limit : {1, 100, count - 1, count, count + 1, 10000}) {
+            if (limit < 1) continue;
+            auto bounded = run(search(query, limit, extra), parallel);
+            auto what = std::string(query) + " by " + sort + page + " at " + std::to_string(limit);
+            EXPECT_EQ(ranked(*exact), ranked(*bounded)) << what;
+            int64_t total = exact->getMatchCount(), pinned = exact->docList()->found_pinned.value_or(0);
+            if (bounded->docList()->found_gte) {
+              EXPECT_LT(limit, total - pinned) << what;
+              EXPECT_EQ(limit + pinned, bounded->getMatchCount()) << what;
+            } else EXPECT_EQ(total, bounded->getMatchCount()) << what;
+          }
+        }
+      }
+    }
+    auto estimate = run(search(query, -2, R"(,"sort":"n_i asc")"), 1);
+    EXPECT_EQ(count, estimate->getMatchCount());
+    EXPECT_FALSE(estimate->docList()->found_gte);
+  }
+}
+
+TEST_F(BoundedCountTest, fieldSortSkipsUnderABoundedCount) {
+  CollectionHelper helper("bounded_windows");
+  helper.getIndexWriter()->snapshots.readers.filterCache = std::make_shared<FilterCache>(FilterCacheConfig{.maxBytes = 0});
+  std::vector<Doc> docs;
+  for (int i = 0; i < 40000; i++) {
+    docs.push_back(flatdoc("id", std::to_string(i), "body_w",
+        std::string(i % 2 ? "alpha" : "pad") + (i % 3 ? " beta" : ""), "n_i", (int64_t)i));
+  }
+  ASSERT_TRUE(helper.indexAll(docs, UpdateMessage::COMMIT).success);
+  SkipStatsScope stats;
+  std::vector<std::string> first;
+  auto work = [&](int64_t countLimit, bool scores, bool gte) {
+    SkipStats::reset();
+    auto req = localReq(helper.getSearchEngine());
+    req->collection("bounded_windows");
+    auto& list = req->topDocs().exprQuery("body_w:alpha OR body_w:beta").limit(10).countLimit(countLimit).fields({"id"});
+    if (scores) list.getScores();
+    qb::sort(list, "n_i", qb::ASC);
+    req->execute(1); EXPECT_OK(req);
+    EXPECT_EQ(gte, req->docList()->found_gte);
+    if (countLimit) { EXPECT_EQ(gte ? countLimit : 33333, req->getMatchCount()); }
+    std::vector<std::string> ids;
+    for (auto id : std::get<api::ColStr>(req->docList()->columns.at("id").kind).v) ids.emplace_back(id);
+    if (first.empty()) first = ids;
+    EXPECT_EQ(first, ids);
+    return std::pair{SkipStats::fieldSortDocsGathered, SkipStats::fieldSortBlocksSkipped};
+  };
+  for (bool scores : {false, true}) {
+    auto uncounted = work(0, scores, false);
+    EXPECT_EQ(uncounted, work(1000, scores, true));
+    EXPECT_EQ(uncounted, work(33332, scores, true));
+    EXPECT_EQ(1, SkipStats::boundedCountSegments);
+    EXPECT_EQ(uncounted, work(33333, scores, false));
+    EXPECT_NE(uncounted, work(-1, scores, false));
+  }
 }
 
 TEST_F(BoundedCountTest, explicitDomainCountsExactly) {

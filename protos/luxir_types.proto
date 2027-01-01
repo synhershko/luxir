@@ -228,7 +228,8 @@ message TopDocs {
   // estimate_count flag but for this list alone. The flag applies to an unset
   // or positive count_limit, never to an explicit 0 or -1. An exact count is
   // valid for every nonzero value. Must be >= -2. Ops, collapse, diversify,
-  // field sorts, nested lists and limit 0 retain exact counting.
+  // nested lists and limit 0 retain exact counting, and so do field sorts
+  // under an estimate.
   optional sint64 count_limit = 5;
   bool get_scores = 6;          // return the relevancy score for each document returned
 
